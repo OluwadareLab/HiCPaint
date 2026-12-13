@@ -1,4 +1,6 @@
+import hashlib
 import os
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from typing import List, Optional, Sequence, Tuple
@@ -288,6 +290,7 @@ class ImageDataset(Dataset):
         image_size: Optional[int] = None,
         mask_placement: str = "mixed",
         img_dir: Optional[str] = None,
+        cache_dir: Optional[str] = None,
     ):
         if mask_placement not in MASK_PLACEMENTS:
             raise ValueError(
@@ -302,6 +305,7 @@ class ImageDataset(Dataset):
         self.deterministic_masks = deterministic_masks
         self.image_size = image_size
         self.img_dir = img_dir
+        self.cache_dir = cache_dir or None
         self._epoch_rng = np.random.default_rng(seed)
 
     def __len__(self):
@@ -310,8 +314,39 @@ class ImageDataset(Dataset):
     def set_epoch(self, epoch: int):
         self._epoch_rng = np.random.default_rng(self.seed + epoch * 10007)
 
-    def __getitem__(self, idx):
-        path = self.image_paths[idx]
+    def _cache_path(self, path: str) -> Optional[str]:
+        if not self.cache_dir:
+            return None
+        key_src = f"{path}|{self.edge_sigma:.6g}|{self.image_size or 0}"
+        digest = hashlib.sha1(key_src.encode("utf-8")).hexdigest()[:24]
+        return os.path.join(self.cache_dir, digest[:2], f"{digest}.bin")
+
+    def _load_static_features(
+        self, path: str
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cpath = self._cache_path(path)
+        if cpath is not None and os.path.isfile(cpath):
+            try:
+                with open(cpath, "rb") as fid:
+                    raw = fid.read()
+                h_est = self.image_size or int(round(((len(raw) * 8) / 35.0) ** 0.5))
+                n_pix = h_est * h_est
+                gray_bytes = n_pix * 4
+                bit_bytes = (3 * n_pix + 7) // 8
+                if len(raw) == gray_bytes + bit_bytes and h_est > 0:
+                    gray = np.frombuffer(raw, dtype=np.float32, count=n_pix).reshape(
+                        h_est, h_est
+                    ).copy()
+                    bits = np.unpackbits(
+                        np.frombuffer(raw, dtype=np.uint8, offset=gray_bytes)
+                    )[: 3 * n_pix].reshape(3, h_est, h_est)
+                    edge_full = bits[0].astype(np.float32)
+                    line_full = bits[1].astype(np.float32)
+                    dot_full = bits[2].astype(np.float32)
+                    return gray, edge_full, line_full, dot_full
+            except OSError:
+                pass
+
         gray = normalize_hic(load_hic_array(path, self.img_dir))
         if self.image_size is not None and gray.shape != (
             self.image_size,
@@ -320,6 +355,31 @@ class ImageDataset(Dataset):
             raise ValueError(
                 f"{path}: expected {self.image_size}x{self.image_size}, got {gray.shape}"
             )
+        edge_full = make_canny_edge(gray, sigma=self.edge_sigma)
+        line_full = make_hough_line(gray, edge=edge_full)
+        dot_full = make_shi_tomasi_dots(gray)
+
+        if cpath is not None and gray.shape[0] == gray.shape[1]:
+            try:
+                os.makedirs(os.path.dirname(cpath), exist_ok=True)
+                packed_bits = np.packbits(
+                    np.stack(
+                        [edge_full > 0.5, line_full > 0.5, dot_full > 0.5], axis=0
+                    ).astype(np.uint8)
+                )
+                tmp = f"{cpath}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp, "wb") as fid:
+                    fid.write(np.ascontiguousarray(gray, dtype=np.float32).tobytes())
+                    fid.write(packed_bits.tobytes())
+                os.replace(tmp, cpath)
+            except OSError:
+                pass
+
+        return gray, edge_full, line_full, dot_full
+
+    def __getitem__(self, idx):
+        path = self.image_paths[idx]
+        gray, edge_full, line_full, dot_full = self._load_static_features(path)
 
         if self.deterministic_masks:
             rng = np.random.default_rng(self.seed + idx)
@@ -330,10 +390,9 @@ class ImageDataset(Dataset):
         mask = make_mask(h, w, self.mask_size, rng, self.mask_placement)
         keep = 1.0 - mask
         masked = gray * keep
-        edge_full = make_canny_edge(gray, sigma=self.edge_sigma)
         edge = edge_full * keep
-        line = make_hough_line(gray, edge=edge_full) * keep
-        dot = make_shi_tomasi_dots(gray) * keep
+        line = line_full * keep
+        dot = dot_full * keep
 
         return {
             "gt": _to_1c(gray),
@@ -473,6 +532,7 @@ class CustomDataset:
         mask_placement: str = "mixed",
         max_zero_frac: float = 0.5,
         verbose: bool = True,
+        cache_dir: Optional[str] = None,
     ) -> ImageDataset:
         del augment  # reserved; flips not applied to structured Hi-C yet
         t0 = time.perf_counter()
@@ -540,4 +600,5 @@ class CustomDataset:
             image_size=image_size,
             mask_placement=mask_placement,
             img_dir=self.img_dir,
+            cache_dir=cache_dir,
         )

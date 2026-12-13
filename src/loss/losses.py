@@ -260,8 +260,8 @@ def stratum_corr_loss(
         keep_col = n_k[0] >= 3
         if max_stratum is not None:
             keep_col = keep_col & (k_vals.abs() < int(max_stratum))
-        if not bool(keep_col.any().item()):
-            return pred.new_zeros(())
+            if not bool(keep_col.any().item()):
+                return pred.new_zeros(())
 
         p_pad = p_pad[:, :, keep_col]
         t_pad = t_pad[:, :, keep_col]

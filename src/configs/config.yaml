@@ -15,31 +15,45 @@ file:
   model: ${dir.model_state}/best_model.pt
   test_hic_map: ${dir.output}/inference
   num_visualization_samples: 2
-  val_metrics: ${dir.output}/val_metrics.csv
+  val_metrics: ${dir.output}/val_metrics_ddim.csv
   train_val_loss_plot: ${dir.output}/train_val_loss_plot.png
   log: ${dir.output}/train.log
 
 data:
-  batch_size: 50
+  batch_size: 48
   mask_size: 64
   mask_placement: mixed   # diagonal | random (anywhere) | mixed (50/50 per sample)
   num_workers: 8
   seed: 42
   subset_fraction: 1.0
+  cache_features: true    # cache static gray + Canny/Hough/Shi-Tomasi maps on disk
+  cache_dir: ""           # empty -> <dir.image>/.hicpaint_cache
 
 training:
-  max_steps: 50000         # optimizer steps (replaces epoch loop)
-  eval_every: 500          # validate / unlock / plot every N steps
+  max_steps: 146000        # ~50 epochs at 2,913 steps/epoch (drop_last=True, bs=48)
+  early_eval_step: 0       # 0 disables extra 500-step check; schedule uses 2.5k quick + 10k bench
+  val_loss_every: 2500     # Stratified fixed-proxy check interval (steps): loss + 1-step + DDIM + viz
+  val_sample_every: 0      # 0 disables mid-run 25% bench; post-training uses 100% val via scripts/select_best_val.py
+  eval_batch_size: 128     # independent of training batch_size (15.64 GB peak in bf16 inference)
+  val_loss_samples: 256    # Stratified fixed val proxy size for 1-NFE loss & 1-step metrics
+  val_loss_timesteps: 3    # stratified timesteps per sample (covers low/mid/high noise buckets)
+  val_sample_count: 256    # Stratified fixed val proxy size for DDIM (matches 1-step to avoid FID n-bias)
+  val_bench_fraction: 0.25 # 25% fraction when val_sample_every > 0
+  val_bench_ddim_samples: 256  # DDIM samples when val_sample_every > 0
+  val_sample_steps: 25     # DDIM steps for multi-step sampling
+  val_grid_every: 10000    # Save lightweight EMA weights to checkpoints/grid/ for 100%-val re-ranking
   save_every: 2500         # periodic checkpoint interval (steps)
   log_every: 50            # tqdm / running-loss refresh
-  lr: 2.0e-4
+  lr: 1.2e-4
   min_lr: 1.0e-6
   weight_decay: 0.02      # applied to matmul/conv weights only (not norms/biases)
   warmup_steps: 2500       # linear LR warmup steps
   grad_clip: 1.0
-  patience: 0              # early-stop after N evals without improvement; 0 disables
+  patience: 0              # early-stop after N Tier-2 evals without improvement; 0 disables
   ema_decay: 0.9995       # EMA weights are evaluated and checkpointed; 0 disables
-  use_amp: true           # bf16 autocast (FFT/spectral terms stay fp32)
+  use_amp: true           # bf16 autocast (all losses and FFT/spectral terms stay fp32)
+  use_compile: true       # torch.compile on DiT/FFC/conv_head stages
+  run_final_eval: false   # reserve full split sampling for scripts/infer.py
   # Min-SNR-gamma weighting; 0 disables. Keep 0 for prediction=x0: the x0 target is
   # already uniformly scaled, and min(SNR, gamma) would down-weight exactly the high-t
   # samples that one-step inference (infer_t = T-1) runs on. Use 5.0 for prediction=eps.
@@ -75,13 +89,14 @@ training:
   ssim_t_max_frac: 1.0
   x0_l1_weight: 0.0       # folded into charbonnier; keep 0 to avoid double-counting
   x0_l1_t_max_frac: 0.3
-  # Best checkpoint selection on masked PSNR/SSIM/FID
-  best_selection: balanced   # balanced (pareto + maximin) | weighted (legacy sum below)
+  # Best checkpoint selection on masked HiCRep/SSIM/FID/PSNR (priority order)
+  best_selection: balanced   # balanced (pareto + min-max balance & priority) | weighted
   best_min_step: 2500        # ignore early steps for selection
-  # weighted: maximize w*(PSNR/40) + w*(SSIM/1) - w*(FID/350)
+  # Priority weights (used by both balanced tie/mean term and weighted score)
+  best_hicrep_weight: 4.0
+  best_ssim_weight: 3.0
+  best_fid_weight: 2.0
   best_psnr_weight: 1.0
-  best_ssim_weight: 1.0
-  best_fid_weight: 1.0
 
 model:
   # Spatial / diffusion

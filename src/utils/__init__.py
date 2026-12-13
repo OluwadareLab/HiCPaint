@@ -13,6 +13,7 @@ from .tracking import (
     append_csv_row,
     plot_train_val_errors,
     plot_train_val_loss,
+    save_sample_comparison_grid,
     select_fixed_indices,
     visualize_gt_masked_pred,
 )
@@ -25,6 +26,7 @@ __all__ = [
     "append_csv_row",
     "plot_train_val_errors",
     "plot_train_val_loss",
+    "save_sample_comparison_grid",
     "select_fixed_indices",
     "visualize_gt_masked_pred",
     "init_distributed",

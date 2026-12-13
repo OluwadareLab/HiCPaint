@@ -166,8 +166,9 @@ def _render_error_cell(
     tr: np.ndarray,
     va: np.ndarray,
     title: str,
+    zoom: bool = False,
 ) -> None:
-    """Render one error metric into ``slot`` with auto middle-cut or zoom-in inset."""
+    """Render one error metric into ``slot`` (plain line plot; optional middle-cut/zoom)."""
     finite_all = np.concatenate([tr[np.isfinite(tr)], va[np.isfinite(va)]])
     marker = "o" if ep.size <= 15 else None
 
@@ -203,9 +204,9 @@ def _render_error_cell(
     _plot_pair(ax, ep, tr, va, marker)
     ax.set_title(title)
     ax.set_xlabel("step")
-    zoom = _detect_zoom_region(ep, tr, va)
-    if zoom is not None:
-        (zx0, zx1), (zy0, zy1) = zoom
+    zoom_region = _detect_zoom_region(ep, tr, va) if zoom else None
+    if zoom_region is not None:
+        (zx0, zx1), (zy0, zy1) = zoom_region
         if ax.get_legend_handles_labels()[0]:
             ax.legend(loc="upper left", fontsize=8)
         axins = ax.inset_axes([0.42, 0.44, 0.54, 0.48])
@@ -221,39 +222,36 @@ def _render_error_cell(
 def plot_train_val_errors(
     epochs: Sequence[int],
     series: Mapping[str, Tuple[Sequence[float], Sequence[float]]],
-    out_path: str,
+    out_path: Optional[str] = None,
     titles: Optional[Mapping[str, str]] = None,
     separate_dir: Optional[str] = None,
+    zoom: bool = False,
 ) -> None:
-    """Draw every train/val error metric in a grid figure and optional standalone files."""
+    """Draw individual train/val error plots (and optional combined grid if ``out_path`` set)."""
     keys = list(series.keys())
     if not keys:
         return
-    parent = os.path.dirname(out_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    if out_path:
+        parent = os.path.dirname(out_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
     if separate_dir:
         os.makedirs(separate_dir, exist_ok=True)
 
-    n = len(keys)
-    ncols = max(1, math.ceil(math.sqrt(n)))
-    nrows = max(1, math.ceil(n / ncols))
     ep = np.asarray(list(epochs), dtype=float)
     title_map = titles or {}
 
-    fig = plt.figure(figsize=(6.0 * ncols, 4.4 * nrows))
-    outer = fig.add_gridspec(nrows, ncols, hspace=0.38, wspace=0.26)
-    for i, key in enumerate(keys):
-        r, c = divmod(i, ncols)
-        tr_vals, va_vals = series[key]
-        tr = np.asarray(list(tr_vals), dtype=float)
-        va = np.asarray(list(va_vals), dtype=float)
-        title = title_map.get(key, key)
-        _render_error_cell(fig, outer[r, c], ep, tr, va, title=title)
-        if separate_dir:
+    if separate_dir:
+        for key in keys:
+            tr_vals, va_vals = series[key]
+            tr = np.asarray(list(tr_vals), dtype=float)
+            va = np.asarray(list(va_vals), dtype=float)
+            title = title_map.get(key, key)
             fig_one = plt.figure(figsize=(6.5, 4.6))
             gs_one = fig_one.add_gridspec(1, 1)
-            _render_error_cell(fig_one, gs_one[0, 0], ep, tr, va, title=title)
+            _render_error_cell(
+                fig_one, gs_one[0, 0], ep, tr, va, title=title, zoom=zoom
+            )
             fig_one.savefig(
                 os.path.join(separate_dir, f"{key}.png"),
                 dpi=150,
@@ -261,9 +259,24 @@ def plot_train_val_errors(
             )
             plt.close(fig_one)
 
-    fig.suptitle("Train vs Val Error Metrics", fontsize=13, y=1.01)
-    fig.savefig(out_path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    if out_path:
+        n = len(keys)
+        ncols = max(1, math.ceil(math.sqrt(n)))
+        nrows = max(1, math.ceil(n / ncols))
+        fig = plt.figure(figsize=(6.0 * ncols, 4.4 * nrows))
+        outer = fig.add_gridspec(nrows, ncols, hspace=0.38, wspace=0.26)
+        for i, key in enumerate(keys):
+            r, c = divmod(i, ncols)
+            tr_vals, va_vals = series[key]
+            tr = np.asarray(list(tr_vals), dtype=float)
+            va = np.asarray(list(va_vals), dtype=float)
+            title = title_map.get(key, key)
+            _render_error_cell(
+                fig, outer[r, c], ep, tr, va, title=title, zoom=zoom
+            )
+        fig.suptitle("Train vs Val Error Metrics", fontsize=13, y=1.01)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
 
 
 def select_fixed_indices(n_dataset: int, n_samples: int, seed: int) -> List[int]:
@@ -275,7 +288,7 @@ def select_fixed_indices(n_dataset: int, n_samples: int, seed: int) -> List[int]
     return sorted(rng.choice(n_dataset, size=n, replace=False).tolist())
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def visualize_gt_masked_pred(
     model: nn.Module,
     dataset: Dataset,
@@ -286,6 +299,8 @@ def visualize_gt_masked_pred(
     epoch: int,
     prediction: str = "x0",
     infer_t: int = -1,
+    amp_dtype: Optional[torch.dtype] = None,
+    show_titles: bool = False,
 ) -> None:
     """Save fixed samples: gt | masked | predicted (one-step blind inpaint)."""
     if not indices:
@@ -297,6 +312,11 @@ def visualize_gt_masked_pred(
     n = len(indices)
     fig, axes = plt.subplots(n, 3, figsize=(9, 3 * n), squeeze=False)
     model.eval()
+    ac = (
+        torch.amp.autocast(device_type=device.type, dtype=amp_dtype)
+        if amp_dtype is not None
+        else torch.amp.autocast(device_type=device.type, enabled=False)
+    )
     for row, idx in enumerate(indices):
         sample = dataset[int(idx)]
         gt = sample["gt"].unsqueeze(0).to(device)
@@ -311,15 +331,16 @@ def visualize_gt_masked_pred(
             dim=1,
         )
         y = torch.zeros(1, dtype=torch.long, device=device)
-        pred = schedule.inpaint_onestep(
-            model,
-            mask,
-            masked,
-            y=y,
-            t_value=infer_t,
-            prediction=prediction,
-            structure=structure,
-        )
+        with ac:
+            pred = schedule.inpaint_onestep(
+                model,
+                mask,
+                masked,
+                y=y,
+                t_value=infer_t,
+                prediction=prediction,
+                structure=structure,
+            ).float()
 
         panels = [
             (gt[0, 0].detach().cpu().numpy(), "gt"),
@@ -331,12 +352,67 @@ def visualize_gt_masked_pred(
             ax.imshow(arr, cmap="Reds", vmin=0.0, vmax=1.0, origin="upper")
             ax.set_xticks([])
             ax.set_yticks([])
-            if row == 0:
+            if show_titles and row == 0:
                 ax.set_title(title)
-            if col == 0:
+            if show_titles and col == 0:
                 ax.set_ylabel(f"idx={idx}", fontsize=9)
 
-    fig.suptitle(f"Best step {epoch}  (one-step x0, blind)", fontsize=12)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show_titles:
+        fig.suptitle(f"Best step {epoch}  (one-step x0, blind)", fontsize=12)
+        fig.tight_layout()
+    else:
+        fig.subplots_adjust(left=0, right=1, top=1, bottom=0, wspace=0.03, hspace=0.03)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight", pad_inches=0.02 if not show_titles else 0.1)
+    plt.close(fig)
+
+
+def save_sample_comparison_grid(
+    gt: torch.Tensor,
+    masked: torch.Tensor,
+    pred_ddim: torch.Tensor,
+    pred_onestep: Optional[torch.Tensor],
+    indices: Sequence[int],
+    out_path: str,
+    step: int,
+    ddim_steps: int,
+    max_rows: int = 2,
+    show_titles: bool = False,
+) -> None:
+    """Save validation comparison grid: gt | masked | DDIM-K | (1-step)."""
+    n_avail = min(int(gt.shape[0]), int(max_rows))
+    if n_avail <= 0:
+        return
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    ncols = 4 if pred_onestep is not None else 3
+    fig, axes = plt.subplots(n_avail, ncols, figsize=(3 * ncols, 3 * n_avail), squeeze=False)
+    for row in range(n_avail):
+        panels = [
+            (gt[row, 0].detach().float().cpu().numpy(), "gt"),
+            (masked[row, 0].detach().float().cpu().numpy(), "masked"),
+            (pred_ddim[row, 0].detach().float().cpu().numpy(), f"ddim-{ddim_steps}"),
+        ]
+        if pred_onestep is not None:
+            panels.append(
+                (pred_onestep[row, 0].detach().float().cpu().numpy(), "1-step")
+            )
+        idx_label = int(indices[row]) if row < len(indices) else row
+        for col, (arr, title) in enumerate(panels):
+            ax = axes[row, col]
+            ax.imshow(arr, cmap="Reds", vmin=0.0, vmax=1.0, origin="upper")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if show_titles and row == 0:
+                ax.set_title(title)
+            if show_titles and col == 0:
+                ax.set_ylabel(f"idx={idx_label}", fontsize=9)
+
+    if show_titles:
+        fig.suptitle(f"Val Samples at step {step:,}", fontsize=12)
+        fig.tight_layout()
+    else:
+        fig.subplots_adjust(left=0, right=1, top=1, bottom=0, wspace=0.03, hspace=0.03)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight", pad_inches=0.02 if not show_titles else 0.1)
     plt.close(fig)

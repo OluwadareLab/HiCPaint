@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 from collections import defaultdict
@@ -193,6 +194,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=d["infer_t"],
         help="One-step infer timestep; <0 means T-1.",
     )
+    p.add_argument(
+        "--sample-steps",
+        type=int,
+        default=d["sample_steps"],
+        help="1 uses existing one-step inpaint; >1 uses multi-step DDIM.",
+    )
     p.add_argument("--learn-sigma", action="store_true", default=d["learn_sigma"])
     p.add_argument("--no-learn-sigma", action="store_false", dest="learn_sigma")
     p.add_argument(
@@ -312,10 +319,16 @@ def _save_sample_viz(
     plt.close(fig)
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def run_inference(args: argparse.Namespace) -> None:
     device = torch.device(
         args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu"
+    )
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    ac = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if use_bf16
+        else contextlib.nullcontext()
     )
     os.makedirs(args.output_dir, exist_ok=True)
     viz_dir = os.path.join(args.output_dir, "viz")
@@ -430,14 +443,26 @@ def run_inference(args: argparse.Namespace) -> None:
         dataset, chrom = _labels_from_path(ds.image_paths[idx])
         key = (dataset, chrom)
 
-        pred = schedule.inpaint_onestep(
-            model,
-            mask=mask,
-            masked=masked,
-            t_value=infer_t,
-            prediction=prediction,
-            structure=structure,
-        )
+        with ac:
+            if int(args.sample_steps) > 1:
+                pred = schedule.inpaint(
+                    model,
+                    mask=mask,
+                    masked=masked,
+                    num_steps=int(args.sample_steps),
+                    eta=0.0,
+                    prediction=prediction,
+                    structure=structure,
+                ).float()
+            else:
+                pred = schedule.inpaint_onestep(
+                    model,
+                    mask=mask,
+                    masked=masked,
+                    t_value=infer_t,
+                    prediction=prediction,
+                    structure=structure,
+                ).float()
         overall_metrics.update(pred, gt, mask)
         if key in group_metrics:
             group_metrics[key].update(pred, gt, mask)

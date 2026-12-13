@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -14,30 +14,44 @@ from .hicrep import compute_hicrep_scc_batch, get_hicrep_scc
 
 
 # Typical metric scales so equal weights ≈ equal vote after normalization.
+_HICREP_SCALE = 1.0
 _PSNR_SCALE = 40.0
 _SSIM_SCALE = 1.0
 _FID_SCALE = 350.0
+
+# Priority order: HiCRep > SSIM > FID > PSNR.
+_PRIORITY_ORDER: Tuple[str, ...] = ("hicrep", "ssim", "fid", "psnr")
+DEFAULT_SELECTION_WEIGHTS: Dict[str, float] = {
+    "hicrep": 4.0,
+    "ssim": 3.0,
+    "fid": 2.0,
+    "psnr": 1.0,
+}
 
 
 def masked_selection_score(
     metrics: Dict[str, float],
     w_psnr: float = 1.0,
-    w_ssim: float = 1.0,
-    w_fid: float = 1.0,
+    w_ssim: float = 3.0,
+    w_fid: float = 2.0,
+    w_hicrep: float = 4.0,
 ) -> float:
     """Higher is better on masked hole (scale-normalized):
 
-    ``w_psnr*(PSNR/40) + w_ssim*(SSIM/1) - w_fid*(FID/350)``
+    ``w_hicrep*(HiCRep/1) + w_ssim*(SSIM/1) - w_fid*(FID/350) + w_psnr*(PSNR/40)``
 
-    Default weights=1 → equal contribution at typical ranges. FID may be NaN
-    early (too few samples); then score uses PSNR+SSIM only.
+    FID and HiCRep may be NaN early or on tiny holes; any non-finite optional
+    term is skipped rather than invalidating the score.
     """
     psnr = float(metrics.get("psnr_masked", float("nan")))
     ssim = float(metrics.get("ssim_masked", float("nan")))
     fid = float(metrics.get("fid_masked", float("nan")))
+    hicrep = float(metrics.get("hicrep_masked", float("nan")))
     if not math.isfinite(psnr) or not math.isfinite(ssim):
         return float("-inf")
     score = w_psnr * (psnr / _PSNR_SCALE) + w_ssim * (ssim / _SSIM_SCALE)
+    if math.isfinite(hicrep):
+        score += w_hicrep * (hicrep / _HICREP_SCALE)
     if math.isfinite(fid):
         score -= w_fid * (fid / _FID_SCALE)
     return score
@@ -55,8 +69,8 @@ def _eligible(
 ) -> Tuple[List[Dict[str, float]], Tuple[str, ...]]:
     """Entries competing for best, plus the metric keys in play.
 
-    Once any step has a finite FID, steps without one drop out so all
-    candidates are compared on the same three metrics.
+    Once any step has a finite FID or HiCRep, steps without them drop out so
+    all candidates are compared on the exact same metrics.
     """
     rows = [
         h
@@ -65,10 +79,19 @@ def _eligible(
         and math.isfinite(float(h["psnr"]))
         and math.isfinite(float(h["ssim"]))
     ]
+    active = {"psnr", "ssim"}
     with_fid = [h for h in rows if math.isfinite(float(h.get("fid", float("nan"))))]
     if with_fid:
-        return with_fid, ("psnr", "ssim", "fid")
-    return rows, ("psnr", "ssim")
+        rows = with_fid
+        active.add("fid")
+    with_hicrep = [
+        h for h in rows if math.isfinite(float(h.get("hicrep", float("nan"))))
+    ]
+    if with_hicrep:
+        rows = with_hicrep
+        active.add("hicrep")
+    keys = tuple(k for k in _PRIORITY_ORDER if k in active)
+    return rows, keys
 
 
 def _oriented(h: Dict[str, float], keys: Tuple[str, ...]) -> Tuple[float, ...]:
@@ -79,7 +102,7 @@ def _oriented(h: Dict[str, float], keys: Tuple[str, ...]) -> Tuple[float, ...]:
 def pareto_front(
     history: List[Dict[str, float]], min_step: int = 0
 ) -> List[Dict[str, float]]:
-    """Non-dominated entries over masked PSNR (max), SSIM (max), FID (min)."""
+    """Non-dominated entries over masked HiCRep (max), SSIM (max), FID (min), PSNR (max)."""
     rows, keys = _eligible(history, min_step)
     vecs = [_oriented(h, keys) for h in rows]
     front = []
@@ -94,14 +117,44 @@ def pareto_front(
     return front
 
 
-def balanced_pick(
-    history: List[Dict[str, float]], min_step: int = 0
-) -> Tuple[Optional[int], Dict[str, float], List[int]]:
-    """Pareto step with the highest worst-case normalized metric (maximin).
+def balanced_score(
+    norm_metrics: Mapping[str, float],
+    weights: Optional[Mapping[str, float]] = None,
+    balance_alpha: float = 0.5,
+) -> float:
+    """Combine worst-case balance and priority-weighted normalized mean in [0, 1].
 
-    Each metric is min-max normalized to [0,1] over all eligible steps (FID
-    flipped). Ties on the minimum are broken by the mean. Returns
-    ``(best_step or None, normalized metrics of best, pareto steps)``.
+    ``balance_alpha * min(norm) + (1 - balance_alpha) * weighted_mean(norm)``
+    prevents any single metric from collapsing while breaking Pareto trade-offs
+    according to ``weights`` (default priority: HiCRep > SSIM > FID > PSNR).
+    """
+    if not norm_metrics:
+        return float("-inf")
+    w_map = DEFAULT_SELECTION_WEIGHTS if weights is None else weights
+    vals = [float(v) for v in norm_metrics.values()]
+    worst = min(vals)
+    w_vals = [max(0.0, float(w_map.get(k, 1.0))) for k in norm_metrics]
+    w_sum = sum(w_vals)
+    if w_sum > 0.0:
+        w_mean = sum(w * float(norm_metrics[k]) for w, k in zip(w_vals, norm_metrics)) / w_sum
+    else:
+        w_mean = sum(vals) / len(vals)
+    alpha = float(balance_alpha)
+    return alpha * worst + (1.0 - alpha) * w_mean
+
+
+def balanced_pick(
+    history: List[Dict[str, float]],
+    min_step: int = 0,
+    weights: Optional[Mapping[str, float]] = None,
+) -> Tuple[Optional[int], Dict[str, float], List[int]]:
+    """Pick the optimal balanced Pareto checkpoint with priority weighting.
+
+    Each active metric is min-max normalized to [0, 1] over all eligible steps
+    (FID flipped) so vastly different ranges are directly comparable. From the
+    non-dominated Pareto front, chooses the checkpoint maximizing
+    :func:`balanced_score` (half worst-case floor, half priority-weighted mean),
+    breaking exact ties in priority order ``(hicrep, ssim, fid, psnr)``.
     """
     rows, keys = _eligible(history, min_step)
     front = pareto_front(history, min_step)
@@ -111,15 +164,19 @@ def balanced_pick(
     lo = [min(v[i] for v in vecs) for i in range(len(keys))]
     hi = [max(v[i] for v in vecs) for i in range(len(keys))]
 
-    def norm(h: Dict[str, float]) -> Tuple[float, ...]:
+    def norm_dict(h: Dict[str, float]) -> Dict[str, float]:
         v = _oriented(h, keys)
-        return tuple(
-            (v[i] - lo[i]) / (hi[i] - lo[i]) if hi[i] > lo[i] else 1.0
-            for i in range(len(keys))
-        )
+        return {
+            k: (v[i] - lo[i]) / (hi[i] - lo[i]) if hi[i] > lo[i] else 1.0
+            for i, k in enumerate(keys)
+        }
 
-    best = max(front, key=lambda h: (min(norm(h)), sum(norm(h)) / len(keys)))
-    best_norm = dict(zip(keys, norm(best)))
+    def pick_key(h: Dict[str, float]) -> Tuple[float, ...]:
+        nd = norm_dict(h)
+        return (balanced_score(nd, weights=weights), *(nd[k] for k in keys))
+
+    best = max(front, key=pick_key)
+    best_norm = norm_dict(best)
     return _row_step(best), best_norm, sorted(_row_step(h) for h in front)
 
 

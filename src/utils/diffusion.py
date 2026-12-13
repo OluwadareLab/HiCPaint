@@ -191,7 +191,7 @@ class DiffusionSchedule(nn.Module):
         noise = torch.randn_like(x_t) if float(eta) > 0.0 else torch.zeros_like(x_t)
         return torch.sqrt(abar_prev) * x0 + dir_xt + sigma * noise
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def inpaint_onestep(
         self,
         model: nn.Module,
@@ -202,12 +202,15 @@ class DiffusionSchedule(nn.Module):
         prediction: str = "x0",
         structure: torch.Tensor | None = None,
         zero_hole: bool = True,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Single-pass blind inpaint: noise in hole → predict clean ``x0`` → compose.
 
         ``t_value < 0`` uses ``num_timesteps - 1`` (near-pure noise in the hole).
         ``prediction`` is ``\"x0\"`` (model outputs clean map) or ``\"eps\"``.
         """
+        mask = mask.float()
+        masked = masked.float()
         b = masked.shape[0]
         device = masked.device
         if y is None:
@@ -220,9 +223,12 @@ class DiffusionSchedule(nn.Module):
         # Zero hole only matches training at t = T-1 with x0 prediction (see apply_zero_hole).
         x = (1.0 - mask) * masked
         if not (zero_hole and prediction == "x0" and tv == self.num_timesteps - 1):
-            x = x + mask * torch.randn_like(masked)
+            noise = torch.randn(
+                masked.shape, device=device, dtype=masked.dtype, generator=generator
+            )
+            x = x + mask * noise
         t = torch.full((b,), tv, device=device, dtype=torch.long)
-        out = model(torch.cat([x, mask, masked], dim=1), t, y, structure=structure)
+        out = model(torch.cat([x, mask, masked], dim=1), t, y, structure=structure).float()
         if prediction == "x0":
             x0 = out[:, :1]
         elif prediction == "eps":
@@ -231,7 +237,7 @@ class DiffusionSchedule(nn.Module):
             raise ValueError(f"prediction must be 'x0' or 'eps', got {prediction!r}")
         return ((1.0 - mask) * masked + mask * x0).clamp(0.0, 1.0)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def inpaint(
         self,
         model: nn.Module,
@@ -242,18 +248,24 @@ class DiffusionSchedule(nn.Module):
         eta: float = 0.0,
         prediction: str = "eps",
         structure: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        """Multi-step blind inpainting (DDPM/DDIM). Prefer ``inpaint_onestep`` for x0.
+        """Multi-step blind inpainting (DDPM/DDIM).
 
         Starts from ``(1-mask)*masked + mask*N(0,1)``, denoises, and reinjects
         known pixels after every reverse step.
         """
+        mask = mask.float()
+        masked = masked.float()
         b = masked.shape[0]
         device = masked.device
         if y is None:
             y = torch.zeros(b, dtype=torch.long, device=device)
 
-        x = (1.0 - mask) * masked + mask * torch.randn_like(masked)
+        init_noise = torch.randn(
+            masked.shape, device=device, dtype=masked.dtype, generator=generator
+        )
+        x = (1.0 - mask) * masked + mask * init_noise
 
         use_full = num_steps is None or num_steps >= self.num_timesteps
         if use_full:
@@ -271,9 +283,10 @@ class DiffusionSchedule(nn.Module):
         for i, t_int in enumerate(times):
             t = torch.full((b,), int(t_int), device=device, dtype=torch.long)
             model_in = torch.cat([x, mask, masked], dim=1)
-            out = model(model_in, t, y, structure=structure)
+            out = model(model_in, t, y, structure=structure).float()
             if prediction == "x0":
-                x0 = out[:, :1]
+                # Clamp intermediate x0 to [0, 1] so early overshoots don't amplify across steps.
+                x0 = out[:, :1].clamp(0.0, 1.0)
                 eps = self.predict_eps_from_x0(x, t, x0)
             else:
                 eps = out[:, :1]

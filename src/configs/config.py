@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
-from typing import Any, Dict, Union, get_args, get_origin, get_type_hints
+from typing import Any, Dict, Optional, Union, get_args, get_origin, get_type_hints
 
 from omegaconf import OmegaConf
 
@@ -33,28 +33,43 @@ class FileConfig:
 
 @dataclass
 class DataConfig:
-    batch_size: int
+    batch_size: int = 48
     mask_size: int = 64
     mask_placement: str = "mixed"
-    num_workers: int = 4
+    num_workers: int = 8
     seed: int = 42
     subset_fraction: float = 1.0
+    cache_features: bool = True
+    cache_dir: str = ""
 
 
 @dataclass
 class TrainingConfig:
-    max_steps: int
-    eval_every: int
-    save_every: int
+    max_steps: int = 146000
+    early_eval_step: int = 0
+    val_loss_every: int = 2500
+    val_sample_every: int = 0
+    eval_batch_size: int = 128
+    val_loss_samples: int = 256
+    val_loss_timesteps: int = 3
+    val_sample_count: int = 256
+    val_bench_fraction: float = 0.25
+    val_bench_ddim_samples: int = 256
+    val_sample_steps: int = 25
+    val_grid_every: int = 10000
+    save_every: int = 2500
+    eval_every: Optional[int] = None
     log_every: int = 50
-    lr: float = 2.0e-4
+    lr: float = 1.2e-4
     min_lr: float = 1.0e-6
     weight_decay: float = 0.02
-    warmup_steps: int = 1000
+    warmup_steps: int = 2500
     grad_clip: float = 1.0
     patience: int = 0
     ema_decay: float = 0.9995
     use_amp: bool = True
+    use_compile: bool = True
+    run_final_eval: bool = False
     min_snr_gamma: float = 0.0
     high_t_bias: float = 0.5
     zero_hole_prob: float = 0.25
@@ -85,9 +100,10 @@ class TrainingConfig:
     x0_l1_t_max_frac: float = 0.3
     best_selection: str = "balanced"
     best_min_step: int = 2500
+    best_hicrep_weight: float = 4.0
+    best_ssim_weight: float = 3.0
+    best_fid_weight: float = 2.0
     best_psnr_weight: float = 1.0
-    best_ssim_weight: float = 1.0
-    best_fid_weight: float = 1.0
 
 
 @dataclass
@@ -120,6 +136,7 @@ class InferenceConfig:
     batch_size: int = 4
     num_samples: int = 0
     t: int = -1
+    sample_steps: int = 1
     save_npy: bool = False
     viz_per_chromosome: int = 2
     viz_name: str = "inference_grid.png"
@@ -195,7 +212,21 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "loss_plot": cfg.file.train_val_loss_plot,
         "num_visualization_samples": cfg.file.num_visualization_samples,
         "max_steps": cfg.training.max_steps,
-        "eval_every": cfg.training.eval_every,
+        "early_eval_step": cfg.training.early_eval_step,
+        "val_loss_every": (
+            cfg.training.eval_every
+            if cfg.training.eval_every is not None
+            else cfg.training.val_loss_every
+        ),
+        "val_sample_every": cfg.training.val_sample_every,
+        "eval_batch_size": cfg.training.eval_batch_size,
+        "val_loss_samples": cfg.training.val_loss_samples,
+        "val_loss_timesteps": cfg.training.val_loss_timesteps,
+        "val_sample_count": cfg.training.val_sample_count,
+        "val_bench_fraction": cfg.training.val_bench_fraction,
+        "val_bench_ddim_samples": cfg.training.val_bench_ddim_samples,
+        "val_sample_steps": cfg.training.val_sample_steps,
+        "val_grid_every": cfg.training.val_grid_every,
         "log_every": cfg.training.log_every,
         "batch_size": cfg.data.batch_size,
         "lr": cfg.training.lr,
@@ -207,6 +238,8 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "save_every": cfg.training.save_every,
         "ema_decay": cfg.training.ema_decay,
         "use_amp": cfg.training.use_amp,
+        "use_compile": cfg.training.use_compile,
+        "run_final_eval": cfg.training.run_final_eval,
         "min_snr_gamma": cfg.training.min_snr_gamma,
         "high_t_bias": cfg.training.high_t_bias,
         "zero_hole_prob": cfg.training.zero_hole_prob,
@@ -237,6 +270,7 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "x0_l1_t_max_frac": cfg.training.x0_l1_t_max_frac,
         "best_selection": cfg.training.best_selection,
         "best_min_step": cfg.training.best_min_step,
+        "best_hicrep_weight": cfg.training.best_hicrep_weight,
         "best_psnr_weight": cfg.training.best_psnr_weight,
         "best_ssim_weight": cfg.training.best_ssim_weight,
         "best_fid_weight": cfg.training.best_fid_weight,
@@ -245,6 +279,8 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "mask_size": cfg.data.mask_size,
         "mask_placement": cfg.data.mask_placement,
         "subset_fraction": cfg.data.subset_fraction,
+        "cache_features": cfg.data.cache_features,
+        "cache_dir": cfg.data.cache_dir,
         "patch_size": cfg.model.patch_size,
         "hidden_size": cfg.model.hidden_size,
         "depth": cfg.model.depth,
@@ -263,6 +299,7 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "mask_attn_bias": cfg.model.mask_attn_bias,
         "prediction": cfg.model.prediction,
         "infer_t": cfg.inference.t,
+        "sample_steps": cfg.inference.sample_steps,
         "learn_sigma": cfg.model.learn_sigma,
         "num_workers": cfg.data.num_workers,
         "seed": cfg.data.seed,
@@ -295,6 +332,8 @@ def config_to_test_defaults(cfg: Config) -> Dict[str, Any]:
         "mask_size": cfg.data.mask_size,
         "mask_placement": cfg.data.mask_placement,
         "subset_fraction": cfg.data.subset_fraction,
+        "cache_features": cfg.data.cache_features,
+        "cache_dir": cfg.data.cache_dir,
         "image_size": cfg.model.image_size,
         "patch_size": cfg.model.patch_size,
         "hidden_size": cfg.model.hidden_size,
@@ -314,6 +353,7 @@ def config_to_test_defaults(cfg: Config) -> Dict[str, Any]:
         "num_timesteps": cfg.model.num_timesteps,
         "prediction": cfg.model.prediction,
         "infer_t": cfg.inference.t,
+        "sample_steps": cfg.inference.sample_steps,
         "learn_sigma": cfg.model.learn_sigma,
         "save_npy": cfg.inference.save_npy,
         "viz_per_chromosome": cfg.inference.viz_per_chromosome,
