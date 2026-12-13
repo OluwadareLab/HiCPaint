@@ -202,14 +202,6 @@ def make_canny_edge(gray01: np.ndarray, sigma: float = 3.0) -> np.ndarray:
     return edge
 
 
-def make_diagonal_line(height: int, width: int, band: float = 8.0) -> np.ndarray:
-    """Soft main-diagonal prior as 'line' substitute for Hi-C."""
-    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
-    dist = np.abs(yy - xx)
-    line = np.exp(-(dist**2) / (2.0 * band * band)).astype(np.float32)
-    return line
-
-
 def make_hough_line(
     gray01: np.ndarray,
     edge: Optional[np.ndarray] = None,
@@ -408,13 +400,6 @@ class CustomDataset:
     def __init__(self, record_file: str, img_dir: str):
         self.record_file = record_file
         self.img_dir = img_dir
-
-    def _map_file_for_dir(self, directory: str) -> str:
-        """Pick the Hi-C map file stored under a record directory."""
-        img = os.path.join(directory, "img.npy")
-        if os.path.isfile(img):
-            return img
-        return os.path.join(directory, "img2.npy")
 
     def _resolve_entry(self, entry: str) -> str:
         """Resolve a record line to a loadable ``.npy`` path.

@@ -106,21 +106,25 @@ model:
   prediction: x0          # x0 | eps
   learn_sigma: false      # sigma channel gets no gradient without a VLB term
 
-  # Stage 2: DiT backbone (cwm5 capacity)
+  # Stage 2: DiT backbone
   hidden_size: 512        # head_dim = hidden_size / num_heads must be divisible by 4 (2D RoPE)
-  depth: 8                # main self-attn DiTBlock count
+  depth: 4                # main self-attn DiTBlock count
   num_heads: 8
   dropout: 0.05           # proj dropout; attention dropout stays 0
   mask_attn_bias: 4.0     # soft down-weight hole keys (MAT-style)
 
   # Structure stream (edge / line / dot) + cross-attn into main
-  structure_depth: 4      # structure DiTBlock + DiTCrossBlock count each
+  use_structure: true     # false disables structure FFC/DiT/cross-attn stream
+  structure_depth: 2      # structure DiTBlock + DiTCrossBlock count each (2:1 main-to-structure ratio)
 
   # Stage 1: FFC front-end (local conv + global Fourier) before patchify
   stem_channels: 64       # ConvStem out channels (main + structure)
   ffc_blocks: 4           # residual FFCBlock count per stream; 0 disables
   ffc_ratio_global: 0.5   # fraction of stem channels through Fourier branch
   ffc_downsample: 1       # 2 runs the FFTs at half resolution (4x cheaper)
+  ffc_use_fourier: true   # false swaps FourierUnit for 3x3 spatial conv (ablation)
+  use_ffc_skip: false     # true adds 1x1-projected FFC features into conv_head
+  use_diag_dist: false    # true appends |r-c|/H channel to main FFC input
 
   # Stage 3: local (window) + global (pooled) attention
   lg_blocks: 2

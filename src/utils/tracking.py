@@ -28,29 +28,6 @@ def append_csv_row(path: str, row: Mapping[str, object], fieldnames: Sequence[st
         writer.writerow({k: row.get(k, "") for k in fieldnames})
 
 
-def plot_train_val_loss(
-    epochs: Sequence[int],
-    train_losses: Sequence[float],
-    val_losses: Sequence[float],
-    out_path: str,
-) -> None:
-    """Draw and save train vs val masked-MSE curves (same metric)."""
-    parent = os.path.dirname(out_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(list(epochs), list(train_losses), label="train_mse", linewidth=2)
-    ax.plot(list(epochs), list(val_losses), label="val_mse", linewidth=2)
-    ax.set_xlabel("step")
-    ax.set_ylabel("masked MSE")
-    ax.set_title("Train vs Val Masked MSE")
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-
-
 def _detect_middle_cut(
     finite_all: np.ndarray,
 ) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:

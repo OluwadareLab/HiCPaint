@@ -59,7 +59,6 @@ from src.utils import (
     is_main_process,
     plot_train_val_errors,
     save_sample_comparison_grid,
-    select_fixed_indices,
     unwrap_model,
     visualize_gt_masked_pred,
     write_log,
@@ -498,108 +497,6 @@ def _compute_rec_losses(
     }
 
 
-@torch.inference_mode()
-def evaluate_val_loss(
-    model: nn.Module,
-    loader: DataLoader,
-    schedule: DiffusionSchedule,
-    device: torch.device,
-    prediction: str = "x0",
-    loss_cfg: Optional[LossConfig] = None,
-    use_ssim: bool = False,
-    use_struct: bool = False,
-    amp_dtype: Optional[torch.dtype] = None,
-    num_timesteps_per_sample: int = 6,
-    seed: int = 42,
-) -> Dict[str, float]:
-    """Tier 1 validation: 1-NFE loss over fixed subset and stratified timesteps."""
-    t0 = time.perf_counter()
-    model.eval()
-    raw = unwrap_model(model)
-    n_t = schedule.num_timesteps
-    k_t = max(1, int(num_timesteps_per_sample))
-    t_grid = (
-        ((torch.arange(k_t, device=device, dtype=torch.float32) + 0.5) / k_t * n_t)
-        .long()
-        .clamp(0, n_t - 1)
-    ).tolist()
-
-    total_mse = 0.0
-    total_samples = 0
-    rec_sums: Dict[str, float] = {}
-    b_sums_t = torch.zeros(3, device=device, dtype=torch.float64)
-    b_cnts_t = torch.zeros(3, device=device, dtype=torch.int64)
-    gen = torch.Generator(device=device)
-
-    for batch_idx, batch in enumerate(tqdm(loader, desc="Tier1 Val Loss", leave=False)):
-        hole_bboxes = (
-            extract_hole_bboxes(batch["mask"]) if loss_cfg is not None else None
-        )
-        gt, mask, masked, structure = _prepare_batch(batch, device)
-        gt = gt.float()
-        mask = mask.float()
-        masked = masked.float()
-        b = gt.shape[0]
-        y = torch.zeros(b, dtype=torch.long, device=device)
-
-        for t_val in t_grid:
-            gen.manual_seed(int(seed) + batch_idx * 1009 + int(t_val))
-            noise = torch.randn(gt.shape, device=device, dtype=gt.dtype, generator=gen)
-            t = torch.full((b,), int(t_val), device=device, dtype=torch.long)
-            x_t, noise = schedule.blind_q_sample(gt, mask, masked, t, noise=noise)
-            with _autocast(device, amp_dtype):
-                out = raw(_model_input(x_t, mask, masked), t, y, structure=structure)
-            out = out.float()
-            if prediction == "x0":
-                x0_pred = _pred_channels(out)
-                base_pred, base_target = x0_pred, gt
-            else:
-                eps = _pred_channels(out)
-                base_pred, base_target = eps, noise
-                x0_pred = schedule.predict_x0_from_eps(x_t, t, eps)
-
-            per_sample = _per_sample_masked_mse(base_pred, base_target, mask)
-            _accumulate_bucket_mse(b_sums_t, b_cnts_t, per_sample, t, n_t)
-
-            if loss_cfg is not None:
-                pred_comp = _compose(mask, masked, x0_pred)
-                rec = _compute_rec_losses(
-                    base_pred=base_pred,
-                    base_target=base_target,
-                    pred=pred_comp,
-                    gt=gt,
-                    mask=mask,
-                    t=t,
-                    schedule=schedule,
-                    prediction=prediction,
-                    cfg=loss_cfg,
-                    hole_bboxes=hole_bboxes,
-                    use_ssim=use_ssim,
-                    use_struct=use_struct,
-                )
-                loss_val = float(rec["mse"].item())
-                for k, v in rec.items():
-                    rec_sums[k] = rec_sums.get(k, 0.0) + float(v.item()) * b
-            else:
-                loss_val = float(masked_mse_loss(base_pred, base_target, mask).item())
-            total_mse += loss_val * b
-            total_samples += b
-
-    bucket_sums, bucket_counts = _buckets_to_dicts(b_sums_t, b_cnts_t)
-
-    denom = max(1, total_samples)
-    metrics: Dict[str, float] = {
-        "val_loss": total_mse / denom,
-        "val_mse": total_mse / denom,
-    }
-    for k, s in rec_sums.items():
-        metrics[f"val_{k}"] = s / denom
-    metrics["val_total_loss"] = metrics.get("val_rec", metrics["val_mse"])
-    metrics.update(_finalize_bucket_mse(bucket_sums, bucket_counts, "val"))
-    metrics["val_loss_time"] = time.perf_counter() - t0
-    return metrics
-
-
 def _ordered_subset_indices(
     pool: Sequence[int],
     n_keep: int,
@@ -903,89 +800,6 @@ def evaluate_val_pass(
 
 
 @torch.inference_mode()
-def evaluate_val_samples(
-    model: nn.Module,
-    sample_batch: Dict[str, torch.Tensor],
-    sample_indices: List[int],
-    schedule: DiffusionSchedule,
-    device: torch.device,
-    image_metrics: ValImageMetrics,
-    out_viz_path: str,
-    step: int,
-    prediction: str = "x0",
-    infer_t: int = -1,
-    num_sample_steps: int = 25,
-    amp_dtype: Optional[torch.dtype] = None,
-    seed: int = 42,
-) -> Dict[str, float]:
-    """Tier 2 validation: EMA multi-step DDIM (+ 1-step comparison) on fixed samples."""
-    t0 = time.perf_counter()
-    model.eval()
-    raw = unwrap_model(model)
-    gt, mask, masked, structure = _prepare_batch(sample_batch, device)
-    gt = gt.float()
-    mask = mask.float()
-    masked = masked.float()
-    b = gt.shape[0]
-    y = torch.zeros(b, dtype=torch.long, device=device)
-
-    gen_ddim = torch.Generator(device=device).manual_seed(int(seed))
-    gen_onestep = torch.Generator(device=device).manual_seed(int(seed) + 1)
-
-    with _autocast(device, amp_dtype):
-        pred_ddim = schedule.inpaint(
-            raw,
-            mask,
-            masked,
-            y=y,
-            num_steps=int(num_sample_steps),
-            eta=0.0,
-            prediction=prediction,
-            structure=structure,
-            generator=gen_ddim,
-        ).float()
-        pred_onestep = schedule.inpaint_onestep(
-            raw,
-            mask,
-            masked,
-            y=y,
-            t_value=infer_t,
-            prediction=prediction,
-            structure=structure,
-            generator=gen_onestep,
-        ).float()
-
-    image_metrics.reset()
-    image_metrics.update(pred_ddim, gt, mask)
-    metrics = dict(image_metrics.compute())
-    metrics["val_sample_mse_ddim"] = float(masked_mse_loss(pred_ddim, gt, mask).item())
-
-    image_metrics.reset()
-    image_metrics.update(pred_onestep, gt, mask)
-    onestep_metrics = image_metrics.compute()
-    for k, v in onestep_metrics.items():
-        metrics[f"onestep_{k}"] = float(v)
-    metrics["val_sample_mse_1step"] = float(
-        masked_mse_loss(pred_onestep, gt, mask).item()
-    )
-
-    save_sample_comparison_grid(
-        gt=gt,
-        masked=masked,
-        pred_ddim=pred_ddim,
-        pred_onestep=pred_onestep,
-        indices=sample_indices,
-        out_path=out_viz_path,
-        step=step,
-        ddim_steps=int(num_sample_steps),
-        max_rows=min(2, b),
-        show_titles=False,
-    )
-    metrics["val_sample_time"] = time.perf_counter() - t0
-    return metrics
-
-
-@torch.inference_mode()
 def evaluate(
     model: nn.Module,
     loader: DataLoader,
@@ -1130,32 +944,6 @@ def _format_loss_summary(args: argparse.Namespace) -> str:
         if float(args.fm_weight) > 0:
             parts.append(f"fm={float(args.fm_weight):g}")
     return " | ".join(parts)
-
-
-def _active_stages(
-    loss_cfg: LossConfig,
-    ssim_unlocked: bool,
-    struct_unlocked: bool,
-    adv_unlocked: bool,
-) -> str:
-    """Return '+'-joined list of loss stages active in the current epoch."""
-    stages = ["base"]
-    if ssim_unlocked and loss_cfg.ssim_weight > 0:
-        stages.append("ssim")
-    if struct_unlocked and any(
-        w > 0
-        for w in (
-            loss_cfg.strat_weight,
-            loss_cfg.insulation_weight,
-            loss_cfg.grad_weight,
-            loss_cfg.dist_weight,
-            loss_cfg.spectral_weight,
-        )
-    ):
-        stages.append("struct")
-    if adv_unlocked and loss_cfg.adv_weight > 0:
-        stages.append("adv")
-    return "+".join(stages)
 
 
 def _format_loss_components(
@@ -1970,6 +1758,10 @@ def train(args: argparse.Namespace) -> None:
         lg_window=args.lg_window,
         lg_pool=args.lg_pool,
         conv_head_blocks=args.conv_head_blocks,
+        use_structure=args.use_structure,
+        ffc_use_fourier=args.ffc_use_fourier,
+        use_ffc_skip=args.use_ffc_skip,
+        use_diag_dist=args.use_diag_dist,
     ).to(device)
     # Conditional PatchGAN: [map, mask, masked].
     disc = PatchDiscriminator(in_channels=3).to(device)
@@ -3223,6 +3015,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Residual conv blocks in the output head.",
     )
     p.add_argument("--mask-attn-bias", type=float, default=d["mask_attn_bias"])
+    p.add_argument(
+        "--use-structure",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_structure"],
+    )
+    p.add_argument(
+        "--ffc-use-fourier",
+        action=argparse.BooleanOptionalAction,
+        default=d["ffc_use_fourier"],
+    )
+    p.add_argument(
+        "--use-ffc-skip",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_ffc_skip"],
+    )
+    p.add_argument(
+        "--use-diag-dist",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_diag_dist"],
+    )
     p.add_argument("--learn-sigma", action="store_true", default=d["learn_sigma"])
     p.add_argument("--no-learn-sigma", action="store_false", dest="learn_sigma")
     p.add_argument("--num-workers", type=int, default=d["num_workers"])

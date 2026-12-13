@@ -1,7 +1,5 @@
 from .losses import (
     AdversarialLoss,
-    adversarial_d_loss,
-    adversarial_g_loss,
     distance_weighted_loss,
     extract_hole_bboxes,
     feature_matching_loss,
@@ -30,8 +28,6 @@ __all__ = [
     "spectral_loss",
     "extract_hole_bboxes",
     "AdversarialLoss",
-    "adversarial_g_loss",
-    "adversarial_d_loss",
     "feature_matching_loss",
     "r1_penalty",
 ]

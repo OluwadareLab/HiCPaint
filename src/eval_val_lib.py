@@ -18,7 +18,6 @@ from src.data_loader.load_data import MASK_PLACEMENTS, CustomDataset
 from src.metric import (
     ValImageMetrics,
     balanced_pick,
-    balanced_score,
     masked_selection_score,
 )
 from src.model import DiffusionTransformer
@@ -163,6 +162,10 @@ def _load_model_weights(
         lg_window=args.lg_window,
         lg_pool=args.lg_pool,
         conv_head_blocks=args.conv_head_blocks,
+        use_structure=args.use_structure,
+        ffc_use_fourier=args.ffc_use_fourier,
+        use_ffc_skip=args.use_ffc_skip,
+        use_diag_dist=args.use_diag_dist,
     ).to(device)
     filtered = {
         k: v
@@ -436,6 +439,26 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--mid-channels", type=int, default=d["mid_channels"])
     p.add_argument("--conv-head-blocks", type=int, default=d["conv_head_blocks"])
     p.add_argument("--mask-attn-bias", type=float, default=d["mask_attn_bias"])
+    p.add_argument(
+        "--use-structure",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_structure"],
+    )
+    p.add_argument(
+        "--ffc-use-fourier",
+        action=argparse.BooleanOptionalAction,
+        default=d["ffc_use_fourier"],
+    )
+    p.add_argument(
+        "--use-ffc-skip",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_ffc_skip"],
+    )
+    p.add_argument(
+        "--use-diag-dist",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_diag_dist"],
+    )
     p.add_argument("--learn-sigma", action=argparse.BooleanOptionalAction, default=d["learn_sigma"])
     p.add_argument(
         "--promote",

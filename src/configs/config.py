@@ -111,10 +111,10 @@ class ModelConfig:
     image_size: int = 256
     patch_size: int = 8
     hidden_size: int = 512
-    depth: int = 8
+    depth: int = 4
     num_heads: int = 8
     dropout: float = 0.05
-    structure_depth: int = 4
+    structure_depth: int = 2
     ffc_blocks: int = 4
     ffc_ratio_global: float = 0.5
     ffc_downsample: int = 1
@@ -125,6 +125,10 @@ class ModelConfig:
     mid_channels: int = 64
     conv_head_blocks: int = 2
     mask_attn_bias: float = 4.0
+    use_structure: bool = True
+    ffc_use_fourier: bool = True
+    use_ffc_skip: bool = False
+    use_diag_dist: bool = False
     prediction: str = "x0"
     learn_sigma: bool = False
     num_timesteps: int = 1000
@@ -297,6 +301,10 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "mid_channels": cfg.model.mid_channels,
         "conv_head_blocks": cfg.model.conv_head_blocks,
         "mask_attn_bias": cfg.model.mask_attn_bias,
+        "use_structure": cfg.model.use_structure,
+        "ffc_use_fourier": cfg.model.ffc_use_fourier,
+        "use_ffc_skip": cfg.model.use_ffc_skip,
+        "use_diag_dist": cfg.model.use_diag_dist,
         "prediction": cfg.model.prediction,
         "infer_t": cfg.inference.t,
         "sample_steps": cfg.inference.sample_steps,
@@ -350,6 +358,10 @@ def config_to_test_defaults(cfg: Config) -> Dict[str, Any]:
         "mid_channels": cfg.model.mid_channels,
         "conv_head_blocks": cfg.model.conv_head_blocks,
         "mask_attn_bias": cfg.model.mask_attn_bias,
+        "use_structure": cfg.model.use_structure,
+        "ffc_use_fourier": cfg.model.ffc_use_fourier,
+        "use_ffc_skip": cfg.model.use_ffc_skip,
+        "use_diag_dist": cfg.model.use_diag_dist,
         "num_timesteps": cfg.model.num_timesteps,
         "prediction": cfg.model.prediction,
         "infer_t": cfg.inference.t,

@@ -51,6 +51,10 @@ class DiffusionTransformer(nn.Module):
         lg_window: int = 4,
         lg_pool: int = 4,
         conv_head_blocks: int = 2,
+        use_structure: bool = True,
+        ffc_use_fourier: bool = True,
+        use_ffc_skip: bool = False,
+        use_diag_dist: bool = False,
     ):
         super().__init__()
         if img_size % patch_size != 0:
@@ -63,7 +67,7 @@ class DiffusionTransformer(nn.Module):
             raise ValueError(
                 "structure expects 3 channels ([edge-canny, line-hough, dot-shi-tomasi])"
             )
-        if structure_depth < 1:
+        if use_structure and structure_depth < 1:
             raise ValueError(f"structure_depth must be >= 1, got {structure_depth}")
         if hidden_size % num_heads != 0 or (hidden_size // num_heads) % 4 != 0:
             raise ValueError(
@@ -117,6 +121,10 @@ class DiffusionTransformer(nn.Module):
         self.lg_window = int(lg_window)
         self.lg_pool = int(lg_pool)
         self.conv_head_blocks = int(conv_head_blocks)
+        self.use_structure = bool(use_structure)
+        self.ffc_use_fourier = bool(ffc_use_fourier)
+        self.use_ffc_skip = bool(use_ffc_skip)
+        self.use_diag_dist = bool(use_diag_dist)
         self.grid_size = grid_size
 
         # FFC runs on the (optionally downsampled) feature map, so the token patch
@@ -125,13 +133,22 @@ class DiffusionTransformer(nn.Module):
         self.feat_size = feat_size
         self.token_patch_size = patch_size // self.ffc_downsample
 
+        if self.use_diag_dist:
+            coords = torch.arange(img_size, dtype=torch.float32)
+            diag_dist = (coords[:, None] - coords[None, :]).abs() / max(1, img_size - 1)
+            self.register_buffer("diag_dist_map", diag_dist.view(1, 1, img_size, img_size), persistent=False)
+        else:
+            self.diag_dist_map = None
+
         # Stage 1: local (conv) + global (Fourier) structure before patchify.
+        stem_in_channels = in_channels + (1 if self.use_diag_dist else 0)
         self.ffc_encoder = FFCEncoder(
-            in_channels=in_channels,
+            in_channels=stem_in_channels,
             out_channels=self.stem_channels,
             blocks=self.ffc_blocks,
             ratio_global=self.ffc_ratio_global,
             downsample=self.ffc_downsample,
+            use_fourier=self.ffc_use_fourier,
         )
         self.feat_embedder = PatchEmbed(
             feat_size, self.token_patch_size, self.stem_channels, hidden_size
@@ -141,19 +158,27 @@ class DiffusionTransformer(nn.Module):
         self.masked_embedder = PatchEmbed(img_size, patch_size, 1, hidden_size)
 
         # Structure stream: masked [edge, line, dot].
-        self.structure_ffc_encoder = FFCEncoder(
-            in_channels=structure_channels,
-            out_channels=self.stem_channels,
-            blocks=self.ffc_blocks,
-            ratio_global=self.ffc_ratio_global,
-            downsample=self.ffc_downsample,
-        )
-        self.structure_feat_embedder = PatchEmbed(
-            feat_size, self.token_patch_size, self.stem_channels, hidden_size
-        )
-        self.edge_embedder = PatchEmbed(img_size, patch_size, 1, hidden_size)
-        self.line_embedder = PatchEmbed(img_size, patch_size, 1, hidden_size)
-        self.dot_embedder = PatchEmbed(img_size, patch_size, 1, hidden_size)
+        if self.use_structure:
+            self.structure_ffc_encoder = FFCEncoder(
+                in_channels=structure_channels,
+                out_channels=self.stem_channels,
+                blocks=self.ffc_blocks,
+                ratio_global=self.ffc_ratio_global,
+                downsample=self.ffc_downsample,
+                use_fourier=self.ffc_use_fourier,
+            )
+            self.structure_feat_embedder = PatchEmbed(
+                feat_size, self.token_patch_size, self.stem_channels, hidden_size
+            )
+            self.edge_embedder = PatchEmbed(img_size, patch_size, 1, hidden_size)
+            self.line_embedder = PatchEmbed(img_size, patch_size, 1, hidden_size)
+            self.dot_embedder = PatchEmbed(img_size, patch_size, 1, hidden_size)
+        else:
+            self.structure_ffc_encoder = None
+            self.structure_feat_embedder = None
+            self.edge_embedder = None
+            self.line_embedder = None
+            self.dot_embedder = None
 
         self.t_embedder = TimestepEmbedder(hidden_size)
         self.y_embedder = LabelEmbedder(num_classes, hidden_size, class_dropout_prob)
@@ -182,32 +207,37 @@ class DiffusionTransformer(nn.Module):
                 for _ in range(depth)
             ]
         )
-        self.structure_blocks = nn.ModuleList(
-            [
-                DiTBlock(
-                    hidden_size,
-                    num_heads,
-                    mlp_ratio=mlp_ratio,
-                    attn_drop=attn_drop,
-                    proj_drop=proj_drop,
-                )
-                for _ in range(self.structure_depth)
-            ]
-        )
-        # Main ← structure cross-attn, interleaved evenly across main depth.
-        self.cross_blocks = nn.ModuleList(
-            [
-                DiTCrossBlock(
-                    hidden_size,
-                    num_heads,
-                    mlp_ratio=mlp_ratio,
-                    attn_drop=attn_drop,
-                    proj_drop=proj_drop,
-                )
-                for _ in range(self.structure_depth)
-            ]
-        )
-        self._cross_interval = max(1, depth // self.structure_depth)
+        if self.use_structure:
+            self.structure_blocks = nn.ModuleList(
+                [
+                    DiTBlock(
+                        hidden_size,
+                        num_heads,
+                        mlp_ratio=mlp_ratio,
+                        attn_drop=attn_drop,
+                        proj_drop=proj_drop,
+                    )
+                    for _ in range(self.structure_depth)
+                ]
+            )
+            # Main ← structure cross-attn, interleaved evenly across main depth.
+            self.cross_blocks = nn.ModuleList(
+                [
+                    DiTCrossBlock(
+                        hidden_size,
+                        num_heads,
+                        mlp_ratio=mlp_ratio,
+                        attn_drop=attn_drop,
+                        proj_drop=proj_drop,
+                    )
+                    for _ in range(self.structure_depth)
+                ]
+            )
+            self._cross_interval = max(1, depth // self.structure_depth)
+        else:
+            self.structure_blocks = nn.ModuleList()
+            self.cross_blocks = nn.ModuleList()
+            self._cross_interval = max(1, depth)
 
         # Stage 3: windowed local + pooled global attention over the same tokens.
         self.lg_stage = nn.ModuleList(
@@ -228,6 +258,11 @@ class DiffusionTransformer(nn.Module):
         # Stage 4: unpatchify to mid-channel maps, then a pure conv output path.
         self.final_layer = FinalLayer(
             hidden_size, self.token_patch_size, self.mid_channels
+        )
+        self.ffc_skip_proj = (
+            nn.Conv2d(self.stem_channels, self.mid_channels, kernel_size=1)
+            if self.use_ffc_skip
+            else None
         )
         self.conv_head = nn.Sequential(
             *[ResConvBlock(self.mid_channels) for _ in range(self.conv_head_blocks)]
@@ -257,6 +292,8 @@ class DiffusionTransformer(nn.Module):
             self.line_embedder,
             self.dot_embedder,
         ):
+            if embedder is None:
+                continue
             w = embedder.proj.weight.data
             nn.init.xavier_uniform_(w.view([w.shape[0], -1]))
             nn.init.constant_(embedder.proj.bias, 0)
@@ -295,10 +332,6 @@ class DiffusionTransformer(nn.Module):
         )
         return -self.mask_attn_bias * patch_hole
 
-    def _mask_attn_bias(self, mask: torch.Tensor) -> torch.Tensor:
-        """Full-attention key bias ``(B, 1, 1, N)``, broadcast over heads and queries."""
-        return self._patch_key_bias(mask).flatten(2).unsqueeze(2)
-
     def forward(
         self,
         x: torch.Tensor,
@@ -325,21 +358,37 @@ class DiffusionTransformer(nn.Module):
                 dtype=x.dtype,
             )
 
-        feat = self.ffc_encoder(x)
+        if self.use_diag_dist:
+            diag = self.diag_dist_map.expand(x.shape[0], -1, -1, -1).to(dtype=x.dtype)
+            ffc_in = torch.cat([x, diag], dim=1)
+        else:
+            ffc_in = x
+        feat = self.ffc_encoder(ffc_in)
         tokens = (
             self.feat_embedder(feat)
             + self.mask_embedder(mask)
             + self.masked_embedder(masked)
         )
 
-        edge, line, dot = structure[:, 0:1], structure[:, 1:2], structure[:, 2:3]
-        struct_feat = self.structure_ffc_encoder(structure)
-        struct_tokens = (
-            self.structure_feat_embedder(struct_feat)
-            + self.edge_embedder(edge)
-            + self.line_embedder(line)
-            + self.dot_embedder(dot)
-        )
+        struct_tokens = None
+        if self.use_structure:
+            if structure is None:
+                structure = torch.zeros(
+                    x.shape[0],
+                    self.structure_channels,
+                    x.shape[2],
+                    x.shape[3],
+                    device=x.device,
+                    dtype=x.dtype,
+                )
+            edge, line, dot = structure[:, 0:1], structure[:, 1:2], structure[:, 2:3]
+            struct_feat = self.structure_ffc_encoder(structure)
+            struct_tokens = (
+                self.structure_feat_embedder(struct_feat)
+                + self.edge_embedder(edge)
+                + self.line_embedder(line)
+                + self.dot_embedder(dot)
+            )
 
         t_emb = self.t_embedder(t)
         y_emb = self.y_embedder(y, self.training)
@@ -349,14 +398,16 @@ class DiffusionTransformer(nn.Module):
 
         rope = (self.rope_cos, self.rope_sin)
 
-        for block in self.structure_blocks:
-            struct_tokens = block(struct_tokens, c, attn_bias=attn_bias, rope=rope)
+        if self.use_structure:
+            for block in self.structure_blocks:
+                struct_tokens = block(struct_tokens, c, attn_bias=attn_bias, rope=rope)
 
         cross_i = 0
         for i, block in enumerate(self.blocks):
             tokens = block(tokens, c, attn_bias=attn_bias, rope=rope)
             if (
-                cross_i < len(self.cross_blocks)
+                self.use_structure
+                and cross_i < len(self.cross_blocks)
                 and (i + 1) % self._cross_interval == 0
             ):
                 tokens = self.cross_blocks[cross_i](
@@ -365,7 +416,7 @@ class DiffusionTransformer(nn.Module):
                 cross_i += 1
 
         # If depth not divisible by structure_depth, apply remaining cross blocks.
-        while cross_i < len(self.cross_blocks):
+        while self.use_structure and cross_i < len(self.cross_blocks):
             tokens = self.cross_blocks[cross_i](
                 tokens, struct_tokens, c, attn_bias=attn_bias, rope=rope
             )
@@ -387,29 +438,9 @@ class DiffusionTransformer(nn.Module):
 
         h = self.final_layer(tokens, c)
         h = self.unpatchify(h, self.mid_channels)
+        if self.ffc_skip_proj is not None:
+            h = h + self.ffc_skip_proj(feat)
         h = self.conv_head(h)
         out = self.decoder(h)
         out = self.hole_refine(out, mask)
         return out
-
-    def forward_with_cfg(
-        self,
-        x: torch.Tensor,
-        t: torch.Tensor,
-        y: torch.Tensor,
-        cfg_scale: float,
-        structure: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Classifier-free guidance forward pass."""
-        half = x[: len(x) // 2]
-        combined = torch.cat([half, half], dim=0)
-        struct = None
-        if structure is not None:
-            half_s = structure[: len(structure) // 2]
-            struct = torch.cat([half_s, half_s], dim=0)
-        model_out = self.forward(combined, t, y, structure=struct)
-        eps, rest = model_out[:, : self.gt_channels], model_out[:, self.gt_channels :]
-        cond_eps, uncond_eps = torch.split(eps, len(eps) // 2, dim=0)
-        half_eps = uncond_eps + cfg_scale * (cond_eps - uncond_eps)
-        eps = torch.cat([half_eps, half_eps], dim=0)
-        return torch.cat([eps, rest], dim=1)

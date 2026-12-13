@@ -170,28 +170,6 @@ def _crop_hole_rect(
     return pred[index, 0, y0:y1, x0:x1], target[index, 0, y0:y1, x0:x1]
 
 
-def _crop_hole_on_diagonal(
-    pred: torch.Tensor,
-    target: torch.Tensor,
-    mask: torch.Tensor,
-    index: int,
-    min_size: int,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Square crop of the hole bbox that lies on the map's main diagonal.
-
-    Diagonal-anchored scores (insulation) are undefined for off-diagonal holes,
-    which return ``None``.
-    """
-    box = _hole_bbox(mask[index, 0])
-    if box is None:
-        return None
-    y0, y1, x0, x1 = box
-    a, b = max(y0, x0), min(y1, x1)
-    if b - a < min_size:
-        return None
-    return pred[index, 0, a:b, a:b], target[index, 0, a:b, a:b]
-
-
 def _strata_offsets(h: int, w: int) -> range:
     """Every diagonal offset of an ``(h, w)`` crop; each one is a single genomic distance.
 
@@ -358,15 +336,6 @@ def distance_weighted_loss(
         losses.append(torch.stack(terms).sum() / total_scale)
         weights.append(w_i.to(dtype=pred.dtype))
     return _reduce_per_sample(losses, weights, pred)
-
-
-def _insulation_profile(m: torch.Tensor, window: int) -> torch.Tensor:
-    """Diamond insulation score along the diagonal of a square map ``(n, n)``."""
-    n = m.shape[-1]
-    kernel = m.new_ones(1, 1, window, window) / float(window * window)
-    box = F.conv2d(m.view(1, 1, n, n), kernel)
-    # box[j, j + window] averages rows [j, j+window) against cols [j+window, j+2*window)
-    return torch.diagonal(box[0, 0], offset=window)
 
 
 def insulation_loss(
@@ -681,24 +650,3 @@ def r1_penalty(
         create_graph=True,
     )[0]
     return grad.reshape(grad.shape[0], -1).pow(2).mean(dim=1).mean()
-
-
-def adversarial_g_loss(
-    fake_logits: torch.Tensor,
-    sample_weight: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Generator adversarial loss (LSGAN): MSE of fake logits toward 1."""
-    return AdversarialLoss().g_loss(fake_logits, sample_weight)
-
-
-def adversarial_d_loss(
-    real_logits: torch.Tensor,
-    fake_logits: torch.Tensor,
-    sample_weight: torch.Tensor | None = None,
-    real_label: float = 1.0,
-    fake_label: float = 0.0,
-) -> torch.Tensor:
-    """Discriminator adversarial loss (LSGAN) with optional soft labels."""
-    return AdversarialLoss(real_label=real_label, fake_label=fake_label).d_loss(
-        real_logits, fake_logits, sample_weight
-    )

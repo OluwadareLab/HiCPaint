@@ -1,0 +1,23 @@
+run_id	phase	config_path	gen_params	diff_vs_cwm5	max_steps	status	best_step	val_hicrep	val_ssim	val_fid	val_psnr	notes
+01_a00_reduced_base	A	ablations/configs/01_a00_reduced_base.yaml	53,794,402	model.depth=4; model.structure_depth=2; training.max_steps=40000	40000	pending						
+02_a01_no_ffc	A	ablations/configs/02_a01_no_ffc.yaml	53,684,578	model.depth=4; model.structure_depth=2; model.ffc_blocks=0; training.max_steps=40000	40000	pending						
+03_a02_no_lg	A	ablations/configs/03_a02_no_lg.yaml	40,664,674	model.depth=4; model.structure_depth=2; model.lg_blocks=0; training.max_steps=40000	40000	pending						
+04_a03_no_structure	A	ablations/configs/04_a03_no_structure.yaml	34,264,002	model.depth=4; model.use_structure=false; model.structure_depth=0; training.max_steps=40000	40000	pending						
+05_a04_ffc_no_fourier	A	ablations/configs/05_a04_ffc_no_fourier.yaml	53,834,338	model.depth=4; model.structure_depth=2; model.ffc_use_fourier=false; training.max_steps=40000	40000	pending						
+06_a05_depth_6_3	A	ablations/configs/06_a05_depth_6_3.yaml	72,699,490	model.depth=6; model.structure_depth=3; training.max_steps=40000	40000	pending						
+07_a06_depth_8_4	A	ablations/configs/07_a06_depth_8_4.yaml	91,604,578	training.max_steps=40000 (cwm5 capacity screening)	40000	pending						
+08_a07_ffc_skip	A	ablations/configs/08_a07_ffc_skip.yaml	53,798,562	model.depth=4; model.structure_depth=2; model.use_ffc_skip=true; training.max_steps=40000	40000	pending						
+09_a08_diag_dist	A	ablations/configs/09_a08_diag_dist.yaml	53,794,690	model.depth=4; model.structure_depth=2; model.use_diag_dist=true; training.max_steps=40000	40000	pending						
+10_a09_patch8_lg4	A	ablations/configs/10_a09_patch8_lg4.yaml	58,638,946	model.depth=4; model.structure_depth=2; model.patch_size=8; model.lg_window=4; model.lg_pool=4; training.max_steps=40000	40000	pending						
+11_b01_lr_6e5	B	ablations/configs/11_b01_lr_6e5.yaml	53,794,402	model.depth=4; model.structure_depth=2; training.lr=6.0e-5; training.max_steps=40000	40000	pending						
+12_b02_lr_2e4	B	ablations/configs/12_b02_lr_2e4.yaml	53,794,402	model.depth=4; model.structure_depth=2; training.lr=2.0e-4; training.max_steps=40000	40000	pending						
+13_b03_dropout_010	B	ablations/configs/13_b03_dropout_010.yaml	53,794,402	model.depth=4; model.structure_depth=2; model.dropout=0.10; training.max_steps=40000	40000	pending						
+14_b04_wd_005	B	ablations/configs/14_b04_wd_005.yaml	53,794,402	model.depth=4; model.structure_depth=2; training.weight_decay=0.05; training.max_steps=40000	40000	pending						
+15_b05_no_gan	B	ablations/configs/15_b05_no_gan.yaml	53,794,402	model.depth=4; model.structure_depth=2; training.adv_weight=0.0; training.fm_weight=0.0; training.max_steps=40000	40000	pending						
+16_b06_no_struct_loss	B	ablations/configs/16_b06_no_struct_loss.yaml	53,794,402	model.depth=4; model.structure_depth=2; training.strat_weight=0.0; training.insulation_weight=0.0; training.grad_weight=0.0; training.max_steps=40000	40000	pending						
+17_b07_dist_spectral	B	ablations/configs/17_b07_dist_spectral.yaml	53,794,402	model.depth=4; model.structure_depth=2; training.dist_weight=0.1; training.spectral_weight=0.05; training.max_steps=40000	40000	pending						
+18_b08_zero_hole_0	B	ablations/configs/18_b08_zero_hole_0.yaml	53,794,402	model.depth=4; model.structure_depth=2; training.zero_hole_prob=0.0; training.max_steps=40000	40000	pending						
+19_c01_cwm5_seed123	C	ablations/configs/19_c01_cwm5_seed123.yaml	91,604,578	data.seed=123 (full 146k cwm5 seed check)	146000	pending						
+20_c02_cwm5_seed777	C	ablations/configs/20_c02_cwm5_seed777.yaml	91,604,578	data.seed=777 (full 146k cwm5 seed check)	146000	pending						
+21_c03_winner_seed123	C	ablations/configs/21_c03_winner_seed123.yaml	53,794,402	model.depth=4; model.structure_depth=2; data.seed=123 (full 146k winner seed check)	146000	pending						
+22_c04_winner_seed777	C	ablations/configs/22_c04_winner_seed777.yaml	53,794,402	model.depth=4; model.structure_depth=2; data.seed=777 (full 146k winner seed check)	146000	pending						

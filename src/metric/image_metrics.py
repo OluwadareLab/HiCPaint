@@ -10,7 +10,7 @@ from torchmetrics.image.fid import FrechetInceptionDistance
 
 from src.loss.losses import extract_hole_bboxes
 
-from .hicrep import compute_hicrep_scc_batch, get_hicrep_scc
+from .hicrep import compute_hicrep_scc_batch
 
 
 # Typical metric scales so equal weights ≈ equal vote after normalization.

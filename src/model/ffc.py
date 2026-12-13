@@ -36,13 +36,25 @@ class FourierUnit(nn.Module):
 class FFC(nn.Module):
     """Fast Fourier Convolution: local spatial features + global Fourier features."""
 
-    def __init__(self, channels: int, ratio_global: float = 0.5):
+    def __init__(
+        self,
+        channels: int,
+        ratio_global: float = 0.5,
+        use_fourier: bool = True,
+    ):
         super().__init__()
         assert 0.0 < ratio_global < 1.0
         self.channels_g = max(1, int(channels * ratio_global))
         self.channels_l = channels - self.channels_g
+        self.use_fourier = bool(use_fourier)
         self.conv_l = nn.Conv2d(self.channels_l, self.channels_l, kernel_size=3, padding=1)
-        self.conv_g = FourierUnit(self.channels_g)
+        self.conv_g: nn.Module = (
+            FourierUnit(self.channels_g)
+            if self.use_fourier
+            else nn.Conv2d(
+                self.channels_g, self.channels_g, kernel_size=3, padding=1, bias=False
+            )
+        )
         self.norm_l = LayerNorm2d(self.channels_l)
         self.norm_g = LayerNorm2d(self.channels_g)
         self.act = nn.GELU()
@@ -57,9 +69,14 @@ class FFC(nn.Module):
 class FFCBlock(nn.Module):
     """Residual FFC: refine DiT mid-res maps with local + global features."""
 
-    def __init__(self, channels: int, ratio_global: float = 0.5):
+    def __init__(
+        self,
+        channels: int,
+        ratio_global: float = 0.5,
+        use_fourier: bool = True,
+    ):
         super().__init__()
-        self.ffc = FFC(channels, ratio_global=ratio_global)
+        self.ffc = FFC(channels, ratio_global=ratio_global, use_fourier=use_fourier)
         self.norm = LayerNorm2d(channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -81,6 +98,7 @@ class FFCEncoder(nn.Module):
         blocks: int = 4,
         ratio_global: float = 0.5,
         downsample: int = 1,
+        use_fourier: bool = True,
     ):
         super().__init__()
         if blocks < 0:
@@ -98,7 +116,11 @@ class FFCEncoder(nn.Module):
         )
         self.blocks = nn.Sequential(
             *[
-                FFCBlock(out_channels, ratio_global=ratio_global)
+                FFCBlock(
+                    out_channels,
+                    ratio_global=ratio_global,
+                    use_fourier=use_fourier,
+                )
                 for _ in range(int(blocks))
             ]
         )
