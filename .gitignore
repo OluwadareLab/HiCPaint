@@ -53,5 +53,5 @@ graphify-out/
 *.csv
 *.md
 !requirements.txt
-.cursor
+.cursor/
 .gitattributes
