@@ -48,10 +48,30 @@ graphify-out/
 .ipynb_checkpoints/
 
 # Local notes / scratch
-!README.md
 *.log
 *.csv
 *.md
+!README.md
 !requirements.txt
-.cursor/
 .gitattributes
+
+# LLM / AI coding assistants & caches
+.agents/
+.claude/
+.gemini/
+.codex/
+.opencode/
+.cursor/
+.cursorrules
+.windsurf/
+.windsurfrules
+.cline/
+.clinerules
+.roo/
+.aider*
+.copilot/
+.mcp.json
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+CURSOR.md
