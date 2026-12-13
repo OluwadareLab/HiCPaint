@@ -41,5 +41,7 @@ def barrier() -> None:
 
 
 def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
-    """Return underlying module if wrapped in DDP/DP."""
-    return model.module if hasattr(model, "module") else model
+    """Return underlying module if wrapped in DDP/DP/torch.compile."""
+    while hasattr(model, "module") or hasattr(model, "_orig_mod"):
+        model = model.module if hasattr(model, "module") else model._orig_mod
+    return model

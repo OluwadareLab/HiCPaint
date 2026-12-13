@@ -9,28 +9,29 @@ from torch.optim.lr_scheduler import LambdaLR
 
 def build_warmup_cosine_scheduler(
     optimizer: Optimizer,
-    warmup_epochs: int,
-    total_epochs: int,
+    warmup_steps: int,
+    total_steps: int,
     min_lr: float,
     base_lr: float,
 ) -> LambdaLR:
-    """Linear warmup for ``warmup_epochs``, then cosine decay to ``min_lr``.
+    """Linear warmup for ``warmup_steps``, then cosine decay to ``min_lr``.
 
-    The returned scheduler steps once per epoch (``scheduler.step()`` after each epoch).
+    The returned scheduler steps once per optimizer step (``scheduler.step()``
+    after each training step).
     """
-    if total_epochs < 1:
-        raise ValueError("total_epochs must be >= 1")
-    warmup_epochs = max(0, int(warmup_epochs))
+    if total_steps < 1:
+        raise ValueError("total_steps must be >= 1")
+    warmup_steps = max(0, int(warmup_steps))
     min_ratio = float(min_lr) / float(base_lr) if base_lr > 0 else 0.0
     min_ratio = max(0.0, min(1.0, min_ratio))
 
-    def lr_lambda(epoch: int) -> float:
-        if warmup_epochs > 0 and epoch < warmup_epochs:
-            return float(epoch + 1) / float(warmup_epochs)
-        if total_epochs <= warmup_epochs:
+    def lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        if total_steps <= warmup_steps:
             return 1.0
-        progress = float(epoch - warmup_epochs) / float(
-            max(1, total_epochs - warmup_epochs)
+        progress = float(step - warmup_steps) / float(
+            max(1, total_steps - warmup_steps)
         )
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return min_ratio + (1.0 - min_ratio) * cosine

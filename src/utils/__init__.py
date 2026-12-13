@@ -11,6 +11,7 @@ from .logger import write_log
 from .schedulers import build_warmup_cosine_scheduler
 from .tracking import (
     append_csv_row,
+    plot_train_val_errors,
     plot_train_val_loss,
     select_fixed_indices,
     visualize_gt_masked_pred,
@@ -22,6 +23,7 @@ __all__ = [
     "DiffusionSchedule",
     "ModelEma",
     "append_csv_row",
+    "plot_train_val_errors",
     "plot_train_val_loss",
     "select_fixed_indices",
     "visualize_gt_masked_pred",

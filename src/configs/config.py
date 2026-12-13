@@ -20,6 +20,9 @@ class DirConfig:
 @dataclass
 class FileConfig:
     dataset_dict: str
+    train_records: str
+    val_records: str
+    test_records: str
     model: str
     test_hic_map: str
     val_metrics: str
@@ -40,12 +43,14 @@ class DataConfig:
 
 @dataclass
 class TrainingConfig:
-    epochs: int
+    max_steps: int
+    eval_every: int
     save_every: int
-    lr: float
-    min_lr: float
+    log_every: int = 50
+    lr: float = 2.0e-4
+    min_lr: float = 1.0e-6
     weight_decay: float = 0.02
-    warmup_epochs: int = 3
+    warmup_steps: int = 1000
     grad_clip: float = 1.0
     patience: int = 0
     ema_decay: float = 0.9995
@@ -65,6 +70,9 @@ class TrainingConfig:
     adv_weight: float = 0.05
     adv_mse_threshold: float = 0.4
     adv_t_max_frac: float = 1.0
+    adaptive_adv: bool = False
+    adv_lambda_max: float = 1.0e4
+    fm_weight: float = 0.0
     d_lr: float = 1.0e-4
     adv_real_label: float = 0.9
     adv_fake_label: float = 0.1
@@ -76,7 +84,7 @@ class TrainingConfig:
     x0_l1_weight: float = 0.0
     x0_l1_t_max_frac: float = 0.3
     best_selection: str = "balanced"
-    best_min_epoch: int = 5
+    best_min_step: int = 2500
     best_psnr_weight: float = 1.0
     best_ssim_weight: float = 1.0
     best_fid_weight: float = 1.0
@@ -176,6 +184,9 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
     return {
         "device": cfg.device,
         "record_prefix": cfg.dir.data,
+        "train_records": cfg.file.train_records,
+        "val_records": cfg.file.val_records,
+        "test_records": cfg.file.test_records,
         "img_dir": cfg.dir.image,
         "output_dir": cfg.dir.output,
         "checkpoint_dir": cfg.dir.model_state,
@@ -183,12 +194,14 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "val_metrics_csv": cfg.file.val_metrics,
         "loss_plot": cfg.file.train_val_loss_plot,
         "num_visualization_samples": cfg.file.num_visualization_samples,
-        "epochs": cfg.training.epochs,
+        "max_steps": cfg.training.max_steps,
+        "eval_every": cfg.training.eval_every,
+        "log_every": cfg.training.log_every,
         "batch_size": cfg.data.batch_size,
         "lr": cfg.training.lr,
         "min_lr": cfg.training.min_lr,
         "weight_decay": cfg.training.weight_decay,
-        "warmup_epochs": cfg.training.warmup_epochs,
+        "warmup_steps": cfg.training.warmup_steps,
         "grad_clip": cfg.training.grad_clip,
         "patience": cfg.training.patience,
         "save_every": cfg.training.save_every,
@@ -209,6 +222,9 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "adv_weight": cfg.training.adv_weight,
         "adv_mse_threshold": cfg.training.adv_mse_threshold,
         "adv_t_max_frac": cfg.training.adv_t_max_frac,
+        "adaptive_adv": cfg.training.adaptive_adv,
+        "adv_lambda_max": cfg.training.adv_lambda_max,
+        "fm_weight": cfg.training.fm_weight,
         "d_lr": cfg.training.d_lr,
         "adv_real_label": cfg.training.adv_real_label,
         "adv_fake_label": cfg.training.adv_fake_label,
@@ -220,7 +236,7 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "x0_l1_weight": cfg.training.x0_l1_weight,
         "x0_l1_t_max_frac": cfg.training.x0_l1_t_max_frac,
         "best_selection": cfg.training.best_selection,
-        "best_min_epoch": cfg.training.best_min_epoch,
+        "best_min_step": cfg.training.best_min_step,
         "best_psnr_weight": cfg.training.best_psnr_weight,
         "best_ssim_weight": cfg.training.best_ssim_weight,
         "best_fid_weight": cfg.training.best_fid_weight,
@@ -258,10 +274,18 @@ def config_to_test_defaults(cfg: Config) -> Dict[str, Any]:
     split = str(cfg.inference.split).strip().lower()
     if split not in ("train", "val", "test"):
         raise ValueError(f"inference.split must be train|val|test, got {split!r}")
+    split_records = {
+        "train": cfg.file.train_records,
+        "val": cfg.file.val_records,
+        "test": cfg.file.test_records,
+    }
     return {
         "checkpoint": cfg.file.model,
         "dataset_dict": cfg.file.dataset_dict,
-        "record_file": f"{cfg.file.dataset_dict}.{split}",
+        "train_records": cfg.file.train_records,
+        "val_records": cfg.file.val_records,
+        "test_records": cfg.file.test_records,
+        "record_file": split_records[split],
         "img_dir": cfg.dir.image,
         "output_dir": cfg.file.test_hic_map,
         "device": cfg.device,

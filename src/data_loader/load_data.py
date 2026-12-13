@@ -1,12 +1,21 @@
 import os
-from typing import List, Optional
+import time
+from concurrent.futures import ProcessPoolExecutor
+from typing import List, Optional, Sequence, Tuple
 
 import cv2
+import multiprocessing as mp
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+try:
+    from skimage.feature import canny as _sk_canny
+except Exception:  # pragma: no cover - optional dependency fallback
+    _sk_canny = None
+
 _EPSILON = 1e-8
+_ALT_TRIPLET_ROOT = "/mnt/data/hc078/hicinterpolate/timeseries/new_triplets"
 
 
 def _as_2d(array: np.ndarray) -> np.ndarray:
@@ -41,6 +50,89 @@ def zero_fraction(array: np.ndarray) -> float:
     return float(np.mean(_as_2d(array) <= 0.0))
 
 
+def _pick_map_in_dir(directory: str) -> Optional[str]:
+    """Return ``img.npy`` if present, otherwise ``img2.npy`` if present."""
+    img = os.path.join(directory, "img.npy")
+    if os.path.isfile(img):
+        return img
+    img2 = os.path.join(directory, "img2.npy")
+    if os.path.isfile(img2):
+        return img2
+    return None
+
+
+def locate_map_file(path: str, img_dir: Optional[str] = None) -> str:
+    """Find a loadable map for a resolved path, probing only when needed.
+
+    Directory records are stored as ``.../img.npy``. If that file is missing,
+    try ``img2.npy`` in the same directory, then the alternate roots used by
+    the previous resolver.
+    """
+    if os.path.isfile(path):
+        return path
+
+    directory = os.path.dirname(path) if path.endswith(".npy") else path
+    found = _pick_map_in_dir(directory)
+    if found is not None:
+        return found
+
+    roots: List[str] = []
+    rel: Optional[str] = None
+    if img_dir:
+        roots.append(img_dir)
+        alt = img_dir.replace("hc0783.unt.ad.unt.edu", "hc0783@unt.ad.unt.edu")
+        if alt not in roots:
+            roots.append(alt)
+        base = img_dir.rstrip(os.sep)
+        prefix = base + os.sep
+        if directory.startswith(prefix):
+            rel = directory[len(prefix) :]
+        else:
+            abs_base = os.path.abspath(base)
+            abs_dir = os.path.abspath(directory)
+            abs_prefix = abs_base + os.sep
+            if abs_dir.startswith(abs_prefix):
+                rel = os.path.relpath(abs_dir, abs_base)
+    if _ALT_TRIPLET_ROOT not in roots:
+        roots.append(_ALT_TRIPLET_ROOT)
+
+    if rel is not None:
+        for root in roots:
+            found = _pick_map_in_dir(os.path.join(root, rel))
+            if found is not None:
+                return found
+    else:
+        rewritten = directory.replace("hc0783.unt.ad.unt.edu", "hc0783@unt.ad.unt.edu")
+        if rewritten != directory:
+            found = _pick_map_in_dir(rewritten)
+            if found is not None:
+                return found
+    return path
+
+
+def load_hic_array(path: str, img_dir: Optional[str] = None) -> np.ndarray:
+    """Load a Hi-C ``.npy`` map, falling back only if ``img.npy`` is absent."""
+    try:
+        return np.load(path)
+    except FileNotFoundError:
+        if os.path.basename(path) != "img.npy":
+            raise
+        located = locate_map_file(path, img_dir)
+        if located == path:
+            raise
+        return np.load(located)
+
+
+def _sparse_keep_chunk(
+    item: Tuple[Sequence[str], float, Optional[str]],
+) -> List[bool]:
+    paths, max_zero_frac, img_dir = item
+    kept: List[bool] = []
+    for path in paths:
+        kept.append(zero_fraction(load_hic_array(path, img_dir)) <= max_zero_frac)
+    return kept
+
+
 def make_diagonal_mask(
     height: int, width: int, size: int, rng: np.random.Generator
 ) -> np.ndarray:
@@ -53,7 +145,7 @@ def make_diagonal_mask(
     top = int(round(span_y * fraction))
     left = int(round(span_x * fraction))
     mask = np.zeros((height, width), dtype=np.float32)
-    mask[top: top + size, left: left + size] = 1.0
+    mask[top : top + size, left : left + size] = 1.0
     return mask
 
 
@@ -69,7 +161,7 @@ def make_random_mask(
     top = int(rng.integers(0, height - size + 1))
     left = int(rng.integers(0, width - size + 1))
     mask = np.zeros((height, width), dtype=np.float32)
-    mask[top: top + size, left: left + size] = 1.0
+    mask[top : top + size, left : left + size] = 1.0
     return mask
 
 
@@ -82,7 +174,9 @@ def make_mask(
 ) -> np.ndarray:
     """Hole mask by ``placement``: diagonal | random | mixed (50/50)."""
     if placement not in MASK_PLACEMENTS:
-        raise ValueError(f"mask placement must be one of {MASK_PLACEMENTS}, got {placement!r}")
+        raise ValueError(
+            f"mask placement must be one of {MASK_PLACEMENTS}, got {placement!r}"
+        )
     if placement == "mixed":
         placement = "diagonal" if rng.random() < 0.5 else "random"
     if placement == "diagonal":
@@ -93,27 +187,24 @@ def make_mask(
 def make_canny_edge(gray01: np.ndarray, sigma: float = 3.0) -> np.ndarray:
     """Canny edges from [0,1] gray map -> float32 HxW in {0,1}."""
     u8 = np.clip(gray01 * 255.0, 0, 255).astype(np.uint8)
-    try:
-        from skimage.color import rgb2gray
-        from skimage.feature import canny
-
-        rgb = np.stack([gray01, gray01, gray01], axis=-1)
-        edge = canny(rgb2gray(rgb), sigma=sigma).astype(np.float32)
-    except Exception:
-        blured = cv2.GaussianBlur(u8, ksize=(7, 7), sigmaX=sigma, sigmaY=sigma)
-        edge = cv2.Canny(
-            blured, threshold1=int(25.5), threshold2=int(51.0)
-        ).astype(np.float32) / 255.0
+    if _sk_canny is not None:
+        try:
+            return _sk_canny(gray01, sigma=sigma).astype(np.float32)
+        except Exception:
+            pass
+    blured = cv2.GaussianBlur(u8, ksize=(7, 7), sigmaX=sigma, sigmaY=sigma)
+    edge = (
+        cv2.Canny(blured, threshold1=int(25.5), threshold2=int(51.0)).astype(np.float32)
+        / 255.0
+    )
     return edge
 
 
-def make_diagonal_line(
-    height: int, width: int, band: float = 8.0
-) -> np.ndarray:
+def make_diagonal_line(height: int, width: int, band: float = 8.0) -> np.ndarray:
     """Soft main-diagonal prior as 'line' substitute for Hi-C."""
     yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
     dist = np.abs(yy - xx)
-    line = np.exp(-(dist ** 2) / (2.0 * band * band)).astype(np.float32)
+    line = np.exp(-(dist**2) / (2.0 * band * band)).astype(np.float32)
     return line
 
 
@@ -168,7 +259,21 @@ def make_shi_tomasi_dots(
 
 
 def _to_1c(arr: np.ndarray) -> torch.Tensor:
-    return torch.from_numpy(arr.astype(np.float32)).unsqueeze(0)
+    values = np.asarray(arr)
+    if values.dtype != np.float32 or not values.flags.c_contiguous:
+        values = np.ascontiguousarray(values, dtype=np.float32)
+    return torch.from_numpy(values).unsqueeze(0)
+
+
+def dataloader_worker_init(_worker_id: int) -> None:
+    """Prevent OpenCV/PyTorch intra-op thread oversubscription inside DataLoader workers."""
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    try:
+        cv2.setNumThreads(0)
+    except Exception:
+        pass
+    torch.set_num_threads(1)
 
 
 class ImageDataset(Dataset):
@@ -182,6 +287,7 @@ class ImageDataset(Dataset):
         deterministic_masks: bool = False,
         image_size: Optional[int] = None,
         mask_placement: str = "mixed",
+        img_dir: Optional[str] = None,
     ):
         if mask_placement not in MASK_PLACEMENTS:
             raise ValueError(
@@ -195,6 +301,7 @@ class ImageDataset(Dataset):
         self.seed = seed
         self.deterministic_masks = deterministic_masks
         self.image_size = image_size
+        self.img_dir = img_dir
         self._epoch_rng = np.random.default_rng(seed)
 
     def __len__(self):
@@ -205,7 +312,7 @@ class ImageDataset(Dataset):
 
     def __getitem__(self, idx):
         path = self.image_paths[idx]
-        gray = normalize_hic(np.load(path))
+        gray = normalize_hic(load_hic_array(path, self.img_dir))
         if self.image_size is not None and gray.shape != (
             self.image_size,
             self.image_size,
@@ -243,19 +350,42 @@ class CustomDataset:
         self.record_file = record_file
         self.img_dir = img_dir
 
+    def _map_file_for_dir(self, directory: str) -> str:
+        """Pick the Hi-C map file stored under a record directory."""
+        img = os.path.join(directory, "img.npy")
+        if os.path.isfile(img):
+            return img
+        return os.path.join(directory, "img2.npy")
+
+    def _resolve_entry(self, entry: str) -> str:
+        """Resolve a record line to a loadable ``.npy`` path.
+
+        Records may list ``.npy`` files or sample directories that contain
+        ``img.npy`` / ``img2.npy``. Directory records were previously dropped,
+        which left the train split empty and made ``RandomSampler`` fail with
+        ``num_samples=0`` in non-distributed mode.
+
+        Directory records resolve to ``img.npy`` without a filesystem probe.
+        Missing ``img.npy`` files fall back to ``img2.npy`` or alternate roots
+        when the map is loaded.
+        """
+        if entry.endswith(".npy"):
+            if os.path.isabs(entry):
+                return entry
+            return os.path.join(self.img_dir, entry)
+
+        directory = entry if os.path.isabs(entry) else os.path.join(self.img_dir, entry)
+        return os.path.join(directory, "img.npy")
+
     def _prep_paths(self) -> List[str]:
         with open(self.record_file, "r") as fid:
             lines = [line.strip() for line in fid if line.strip()]
 
         paths = []
         for entry in lines:
-            if not entry.endswith(".npy"):
-                continue
-            if os.path.isabs(entry):
-                path = entry
-            else:
-                path = os.path.join(self.img_dir, entry)
-            paths.append(path)
+            path = self._resolve_entry(entry)
+            if entry.endswith(".npy") or path.endswith(".npy"):
+                paths.append(path)
         return paths
 
     @staticmethod
@@ -279,6 +409,27 @@ class CustomDataset:
         idx.sort()
         return [paths[i] for i in idx]
 
+    def _scan_sparse(self, paths: List[str], max_zero_frac: float) -> List[str]:
+        """Keep maps whose zero fraction is at most ``max_zero_frac``."""
+        if not paths:
+            return paths
+        workers = max(1, min(32, os.cpu_count() or 1))
+        if len(paths) < 256 or workers == 1:
+            flags = _sparse_keep_chunk((paths, max_zero_frac, self.img_dir))
+            return [path for path, keep in zip(paths, flags) if keep]
+
+        chunk = 512
+        jobs = [
+            (paths[i : i + chunk], max_zero_frac, self.img_dir)
+            for i in range(0, len(paths), chunk)
+        ]
+        flags: List[bool] = []
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            for part in pool.map(_sparse_keep_chunk, jobs, chunksize=1):
+                flags.extend(part)
+        return [path for path, keep in zip(paths, flags) if keep]
+
     def _filter_sparse(self, paths: List[str], max_zero_frac: float) -> List[str]:
         """Drop maps with more than ``max_zero_frac`` zero pixels (cached per record file)."""
         if max_zero_frac >= 1.0 or not paths:
@@ -289,8 +440,17 @@ class CustomDataset:
         ):
             with open(cache, "r") as fid:
                 keep = {line.strip() for line in fid if line.strip()}
-            return [p for p in paths if p in keep]
-        kept = [p for p in paths if zero_fraction(np.load(p)) <= max_zero_frac]
+            kept = []
+            for path in paths:
+                if path in keep:
+                    kept.append(path)
+                    continue
+                if os.path.basename(path) == "img.npy":
+                    sibling = os.path.join(os.path.dirname(path), "img2.npy")
+                    if sibling in keep:
+                        kept.append(path)
+            return kept
+        kept = self._scan_sparse(paths, max_zero_frac)
         tmp = f"{cache}.{os.getpid()}.tmp"
         try:
             with open(tmp, "w") as fid:
@@ -312,13 +472,64 @@ class CustomDataset:
         subset_fraction: float = 1.0,
         mask_placement: str = "mixed",
         max_zero_frac: float = 0.5,
+        verbose: bool = True,
     ) -> ImageDataset:
         del augment  # reserved; flips not applied to structured Hi-C yet
+        t0 = time.perf_counter()
+        zf = float(max_zero_frac)
+        keep_file = f"{self.record_file}.zf{zf:g}.keep"
+        paths_cache = f"{self.record_file}.zf{zf:g}.paths.cache"
+        header = f"# img_dir={self.img_dir}"
+        rec_mtime = os.path.getmtime(self.record_file)
+        keep_ok = zf >= 1.0 or (
+            os.path.isfile(keep_file) and os.path.getmtime(keep_file) >= rec_mtime
+        )
+        filtered: Optional[List[str]] = None
+        prepared_count: Optional[int] = None
+        if (
+            keep_ok
+            and os.path.isfile(paths_cache)
+            and os.path.getmtime(paths_cache) >= rec_mtime
+            and (
+                zf >= 1.0
+                or os.path.getmtime(paths_cache) >= os.path.getmtime(keep_file)
+            )
+        ):
+            with open(paths_cache, "r") as fid:
+                first = fid.readline().rstrip("\n")
+                if first == header:
+                    filtered = [line.strip() for line in fid if line.strip()]
+                    sparse_mode = "cache"
+
+        if filtered is None:
+            prepared = self._prep_paths()
+            prepared_count = len(prepared)
+            cache_hit = zf < 1.0 and bool(prepared) and keep_ok
+            filtered = self._filter_sparse(prepared, zf)
+            sparse_mode = "off" if zf >= 1.0 else ("cache" if cache_hit else "scan")
+            tmp = f"{paths_cache}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w") as fid:
+                    fid.write(header + "\n")
+                    if filtered:
+                        fid.write("\n".join(filtered) + "\n")
+                os.replace(tmp, paths_cache)
+            except OSError:
+                pass
+
         paths = self._subset_paths(
-            self._filter_sparse(self._prep_paths(), float(max_zero_frac)),
+            filtered,
             seed=seed,
             subset_fraction=subset_fraction,
         )
+        if verbose:
+            total_desc = f"{prepared_count:,} -> " if prepared_count is not None else ""
+            print(
+                f"Dataset {os.path.basename(self.record_file)}: "
+                f"{total_desc}{len(filtered):,} valid -> {len(paths):,} used "
+                f"(sparse={sparse_mode}, {time.perf_counter() - t0:.1f}s)",
+                flush=True,
+            )
         return ImageDataset(
             image_paths=paths,
             mask_size=mask_size,
@@ -328,4 +539,5 @@ class CustomDataset:
             deterministic_masks=deterministic_masks,
             image_size=image_size,
             mask_placement=mask_placement,
+            img_dir=self.img_dir,
         )

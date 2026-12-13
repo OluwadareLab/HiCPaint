@@ -1,13 +1,17 @@
 device: cuda
 
 dir:
-  model_state: ./output/checkpoints
-  output: ./output
-  data: ./dataset/dataset_dict_5000_256
-  image: /home/hc0783.unt.ad.unt.edu/workspace/hicinterpolate/datasets/timeseries/new_triplets
+  model_state: /home/hc0783@unt.ad.unt.edu/workspace/hicpaint/output/w_model_5/checkpoints
+  output: /home/hc0783@unt.ad.unt.edu/workspace/hicpaint/output/w_model_5
+  data: /mnt/data/hc078/hicpaint/patches/dataset_dict_5000_256
+  image: /mnt/data/hc078/hicpaint/patches
 
 file:
-  dataset_dict: ./dataset/dataset_dict_5000_256
+  dataset_dict: /mnt/data/hc078/hicpaint/patches/dataset_dict_5000_256
+  # Exclusive split lists (no internal train→val/test split). Override any path later.
+  train_records: ${file.dataset_dict}.train
+  val_records: ${file.dataset_dict}.val
+  test_records: ${file.dataset_dict}.test
   model: ${dir.model_state}/best_model.pt
   test_hic_map: ${dir.output}/inference
   num_visualization_samples: 2
@@ -16,22 +20,24 @@ file:
   log: ${dir.output}/train.log
 
 data:
-  batch_size: 8
+  batch_size: 50
   mask_size: 64
   mask_placement: mixed   # diagonal | random (anywhere) | mixed (50/50 per sample)
-  num_workers: 4
+  num_workers: 8
   seed: 42
   subset_fraction: 1.0
 
 training:
-  epochs: 50
-  save_every: 5
+  max_steps: 50000         # optimizer steps (replaces epoch loop)
+  eval_every: 500          # validate / unlock / plot every N steps
+  save_every: 2500         # periodic checkpoint interval (steps)
+  log_every: 50            # tqdm / running-loss refresh
   lr: 2.0e-4
   min_lr: 1.0e-6
   weight_decay: 0.02      # applied to matmul/conv weights only (not norms/biases)
-  warmup_epochs: 5
+  warmup_steps: 2500       # linear LR warmup steps
   grad_clip: 1.0
-  patience: 0
+  patience: 0              # early-stop after N evals without improvement; 0 disables
   ema_decay: 0.9995       # EMA weights are evaluated and checkpointed; 0 disables
   use_amp: true           # bf16 autocast (FFT/spectral terms stay fp32)
   # Min-SNR-gamma weighting; 0 disables. Keep 0 for prediction=x0: the x0 target is
@@ -53,9 +59,12 @@ training:
   # *_t_max_frac gates losses to t <= frac*T; 1.0 = every t, incl. infer_t = T-1
   struct_t_max_frac: 1.0
   # Adversarial
-  adv_weight: 0.05
+  adv_weight: 0.1
   adv_mse_threshold: 0.4
-  adv_t_max_frac: 1.0
+  adv_t_max_frac: 0.4
+  adaptive_adv: true      # scale adv by ||grad rec|| / ||grad adv|| at decoder.net[-1]
+  adv_lambda_max: 1.0e4
+  fm_weight: 2.0          # D feature-matching L1 on adv-gated samples; 0 disables
   d_lr: 1.0e-4
   adv_real_label: 0.9
   adv_fake_label: 0.1
@@ -68,7 +77,7 @@ training:
   x0_l1_t_max_frac: 0.3
   # Best checkpoint selection on masked PSNR/SSIM/FID
   best_selection: balanced   # balanced (pareto + maximin) | weighted (legacy sum below)
-  best_min_epoch: 5          # ignore warmup epochs for selection
+  best_min_step: 2500        # ignore early steps for selection
   # weighted: maximize w*(PSNR/40) + w*(SSIM/1) - w*(FID/350)
   best_psnr_weight: 1.0
   best_ssim_weight: 1.0
@@ -77,13 +86,13 @@ training:
 model:
   # Spatial / diffusion
   image_size: 256
-  patch_size: 8
+  patch_size: 4
   num_timesteps: 1000
   prediction: x0          # x0 | eps
   learn_sigma: false      # sigma channel gets no gradient without a VLB term
 
-  # Stage 2: DiT backbone
-  hidden_size: 512
+  # Stage 2: DiT backbone (cwm5 capacity)
+  hidden_size: 512        # head_dim = hidden_size / num_heads must be divisible by 4 (2D RoPE)
   depth: 8                # main self-attn DiTBlock count
   num_heads: 8
   dropout: 0.05           # proj dropout; attention dropout stays 0
@@ -100,8 +109,8 @@ model:
 
   # Stage 3: local (window) + global (pooled) attention
   lg_blocks: 2
-  lg_window: 4            # token-grid window side; grid is image_size/patch_size
-  lg_pool: 4              # token-grid pooling factor for global keys/values
+  lg_window: 8            # token-grid window side; grid is image_size/patch_size
+  lg_pool: 8              # token-grid pooling factor for global keys/values
 
   # Stage 4: conv output head
   mid_channels: 64        # unpatchify feature channels

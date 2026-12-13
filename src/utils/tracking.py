@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
-from typing import List, Mapping, Sequence
+from typing import List, Mapping, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset
+
+_TRAIN_COLOR = "#1f77b4"
+_VAL_COLOR = "#ff7f0e"
 
 
 def append_csv_row(path: str, row: Mapping[str, object], fieldnames: Sequence[str]) -> None:
@@ -37,12 +41,227 @@ def plot_train_val_loss(
     fig, ax = plt.subplots(figsize=(7, 4))
     ax.plot(list(epochs), list(train_losses), label="train_mse", linewidth=2)
     ax.plot(list(epochs), list(val_losses), label="val_mse", linewidth=2)
-    ax.set_xlabel("epoch")
+    ax.set_xlabel("step")
     ax.set_ylabel("masked MSE")
     ax.set_title("Train vs Val Masked MSE")
     ax.legend()
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _detect_middle_cut(
+    finite_all: np.ndarray,
+) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """Return ``((lo_ylim), (hi_ylim))`` when an empty vertical gap dominates the span."""
+    if finite_all.size < 2:
+        return None
+    ys = np.sort(finite_all)
+    total_span = float(ys[-1] - ys[0])
+    if total_span <= 1e-12:
+        return None
+    diffs = np.diff(ys)
+    idx = int(np.argmax(diffs))
+    max_gap = float(diffs[idx])
+    lo_span = float(ys[idx] - ys[0])
+    hi_span = float(ys[-1] - ys[idx + 1])
+    if max_gap < 0.45 * total_span or max_gap <= 1.5 * max(lo_span, hi_span, 1e-12):
+        return None
+    lo_pad = min(
+        0.12 * lo_span if lo_span > 1e-12 else 0.05 * max_gap,
+        0.25 * max_gap,
+    )
+    hi_pad = min(
+        0.12 * hi_span if hi_span > 1e-12 else 0.05 * max_gap,
+        0.25 * max_gap,
+    )
+    return (
+        (float(ys[0]) - lo_pad, float(ys[idx]) + lo_pad),
+        (float(ys[idx + 1]) - hi_pad, float(ys[-1]) + hi_pad),
+    )
+
+
+def _padded_bounds(lo: float, hi: float, pad_frac: float = 0.15) -> Tuple[float, float]:
+    span = hi - lo
+    pad = pad_frac * span if span > 1e-12 else max(0.05 * abs(lo), 1e-5)
+    return lo - pad, hi + pad
+
+
+def _detect_zoom_region(
+    ep: np.ndarray, tr: np.ndarray, va: np.ndarray
+) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """Return ``((x0, x1), (y0, y1))`` for an inset zoom when one band/tail is compressed."""
+    tr_fin = tr[np.isfinite(tr)]
+    va_fin = va[np.isfinite(va)]
+    all_fin = np.concatenate([tr_fin, va_fin])
+    if all_fin.size < 4 or ep.size < 2:
+        return None
+    all_lo, all_hi = float(np.min(all_fin)), float(np.max(all_fin))
+    total_span = all_hi - all_lo
+    if total_span <= 1e-12:
+        return None
+
+    x_lo, x_hi = float(np.min(ep)), float(np.max(ep))
+    x_pad = 0.03 * max(x_hi - x_lo, 1.0)
+
+    if tr_fin.size >= 2 and va_fin.size >= 2:
+        tr_lo, tr_hi = float(np.min(tr_fin)), float(np.max(tr_fin))
+        va_lo, va_hi = float(np.min(va_fin)), float(np.max(va_fin))
+        tr_span = max(tr_hi - tr_lo, 1e-12)
+        va_span = max(va_hi - va_lo, 1e-12)
+        if tr_hi < va_hi and (
+            tr_hi <= all_lo + 0.30 * total_span or va_span >= 4.0 * tr_span
+        ):
+            return (x_lo - x_pad, x_hi + x_pad), _padded_bounds(tr_lo, tr_hi)
+        if va_hi < tr_hi and (
+            va_hi <= all_lo + 0.30 * total_span or tr_span >= 4.0 * va_span
+        ):
+            return (x_lo - x_pad, x_hi + x_pad), _padded_bounds(va_lo, va_hi)
+
+    if ep.size >= 4:
+        mid = ep.size // 2
+        tail = np.concatenate(
+            [tr[mid:][np.isfinite(tr[mid:])], va[mid:][np.isfinite(va[mid:])]]
+        )
+        if tail.size >= 2:
+            tail_lo, tail_hi = float(np.min(tail)), float(np.max(tail))
+            tail_span = max(tail_hi - tail_lo, 1e-12)
+            if total_span / tail_span >= 6.0 and tail_hi < all_lo + 0.30 * total_span:
+                tx_lo, tx_hi = float(ep[mid]), float(ep[-1])
+                tx_pad = 0.03 * max(tx_hi - tx_lo, 1.0)
+                return (tx_lo - tx_pad, tx_hi + tx_pad), _padded_bounds(tail_lo, tail_hi)
+    return None
+
+
+def _plot_pair(
+    ax: plt.Axes,
+    ep: np.ndarray,
+    tr: np.ndarray,
+    va: np.ndarray,
+    marker: Optional[str],
+    linewidth: float = 1.8,
+) -> None:
+    kw = {"linewidth": linewidth, "marker": marker, "markersize": 3.5}
+    if np.isfinite(tr).any():
+        ax.plot(ep, tr, label="train", color=_TRAIN_COLOR, **kw)
+    if np.isfinite(va).any():
+        ax.plot(ep, va, label="val", color=_VAL_COLOR, **kw)
+    ax.grid(True, alpha=0.3)
+
+
+def _draw_break_marks(ax_top: plt.Axes, ax_bot: plt.Axes) -> None:
+    d = 0.015
+    kw = {"color": "0.25", "clip_on": False, "linewidth": 1.0}
+    ax_top.plot((-d, +d), (-d, +d), transform=ax_top.transAxes, **kw)
+    ax_top.plot((1 - d, 1 + d), (-d, +d), transform=ax_top.transAxes, **kw)
+    ax_bot.plot((-d, +d), (1 - d, 1 + d), transform=ax_bot.transAxes, **kw)
+    ax_bot.plot((1 - d, 1 + d), (1 - d, 1 + d), transform=ax_bot.transAxes, **kw)
+
+
+def _render_error_cell(
+    fig: plt.Figure,
+    slot,
+    ep: np.ndarray,
+    tr: np.ndarray,
+    va: np.ndarray,
+    title: str,
+) -> None:
+    """Render one error metric into ``slot`` with auto middle-cut or zoom-in inset."""
+    finite_all = np.concatenate([tr[np.isfinite(tr)], va[np.isfinite(va)]])
+    marker = "o" if ep.size <= 15 else None
+
+    if finite_all.size == 0:
+        ax = fig.add_subplot(slot)
+        ax.set_title(title)
+        ax.text(0.5, 0.5, "waiting for unlock", ha="center", va="center", color="0.5")
+        ax.set_xlabel("step")
+        ax.grid(True, alpha=0.3)
+        return
+
+    cut = _detect_middle_cut(finite_all)
+    if cut is not None:
+        lo_lim, hi_lim = cut
+        sub = slot.subgridspec(2, 1, height_ratios=[1.0, 1.3], hspace=0.08)
+        ax_top = fig.add_subplot(sub[0])
+        ax_bot = fig.add_subplot(sub[1], sharex=ax_top)
+        _plot_pair(ax_top, ep, tr, va, marker)
+        _plot_pair(ax_bot, ep, tr, va, marker)
+        ax_top.set_ylim(*hi_lim)
+        ax_bot.set_ylim(*lo_lim)
+        ax_top.spines["bottom"].set_visible(False)
+        ax_bot.spines["top"].set_visible(False)
+        ax_top.tick_params(labelbottom=False, bottom=False)
+        _draw_break_marks(ax_top, ax_bot)
+        ax_top.set_title(f"{title} (cut)")
+        ax_bot.set_xlabel("step")
+        if ax_top.get_legend_handles_labels()[0]:
+            ax_top.legend(loc="upper right", fontsize=8)
+        return
+
+    ax = fig.add_subplot(slot)
+    _plot_pair(ax, ep, tr, va, marker)
+    ax.set_title(title)
+    ax.set_xlabel("step")
+    zoom = _detect_zoom_region(ep, tr, va)
+    if zoom is not None:
+        (zx0, zx1), (zy0, zy1) = zoom
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(loc="upper left", fontsize=8)
+        axins = ax.inset_axes([0.42, 0.44, 0.54, 0.48])
+        _plot_pair(axins, ep, tr, va, marker, linewidth=1.3)
+        axins.set_xlim(zx0, zx1)
+        axins.set_ylim(zy0, zy1)
+        axins.tick_params(labelsize=7)
+        ax.indicate_inset_zoom(axins, edgecolor="0.4", alpha=0.8)
+    elif ax.get_legend_handles_labels()[0]:
+        ax.legend(loc="upper right", fontsize=8)
+
+
+def plot_train_val_errors(
+    epochs: Sequence[int],
+    series: Mapping[str, Tuple[Sequence[float], Sequence[float]]],
+    out_path: str,
+    titles: Optional[Mapping[str, str]] = None,
+    separate_dir: Optional[str] = None,
+) -> None:
+    """Draw every train/val error metric in a grid figure and optional standalone files."""
+    keys = list(series.keys())
+    if not keys:
+        return
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if separate_dir:
+        os.makedirs(separate_dir, exist_ok=True)
+
+    n = len(keys)
+    ncols = max(1, math.ceil(math.sqrt(n)))
+    nrows = max(1, math.ceil(n / ncols))
+    ep = np.asarray(list(epochs), dtype=float)
+    title_map = titles or {}
+
+    fig = plt.figure(figsize=(6.0 * ncols, 4.4 * nrows))
+    outer = fig.add_gridspec(nrows, ncols, hspace=0.38, wspace=0.26)
+    for i, key in enumerate(keys):
+        r, c = divmod(i, ncols)
+        tr_vals, va_vals = series[key]
+        tr = np.asarray(list(tr_vals), dtype=float)
+        va = np.asarray(list(va_vals), dtype=float)
+        title = title_map.get(key, key)
+        _render_error_cell(fig, outer[r, c], ep, tr, va, title=title)
+        if separate_dir:
+            fig_one = plt.figure(figsize=(6.5, 4.6))
+            gs_one = fig_one.add_gridspec(1, 1)
+            _render_error_cell(fig_one, gs_one[0, 0], ep, tr, va, title=title)
+            fig_one.savefig(
+                os.path.join(separate_dir, f"{key}.png"),
+                dpi=150,
+                bbox_inches="tight",
+            )
+            plt.close(fig_one)
+
+    fig.suptitle("Train vs Val Error Metrics", fontsize=13, y=1.01)
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
@@ -117,7 +336,7 @@ def visualize_gt_masked_pred(
             if col == 0:
                 ax.set_ylabel(f"idx={idx}", fontsize=9)
 
-    fig.suptitle(f"Best epoch {epoch}  (one-step x0, blind)", fontsize=12)
+    fig.suptitle(f"Best step {epoch}  (one-step x0, blind)", fontsize=12)
     fig.tight_layout()
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)

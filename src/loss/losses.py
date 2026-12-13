@@ -21,6 +21,63 @@ def masked_mse_loss(
     return diff.sum() / denom
 
 
+HoleBBoxes = tuple[list[bool], list[int], list[int], list[int], list[int]]
+
+
+def extract_hole_bboxes(mask: torch.Tensor) -> HoleBBoxes:
+    """Compute per-sample ``(has_hole, y0, y1, x0, x1)`` hole bounding boxes."""
+    m = mask[:, 0] > 0.5
+    _, h, w = m.shape
+    row_any = m.any(dim=2)
+    col_any = m.any(dim=1)
+    has_hole = row_any.any(dim=1)
+    row_i = row_any.to(torch.int64)
+    col_i = col_any.to(torch.int64)
+    y0 = row_i.argmax(dim=1)
+    y1 = h - row_i.flip(1).argmax(dim=1)
+    x0 = col_i.argmax(dim=1)
+    x1 = w - col_i.flip(1).argmax(dim=1)
+    packed = torch.stack([has_hole.to(torch.int64), y0, y1, x0, x1], dim=0).cpu().tolist()
+    return (
+        [bool(v) for v in packed[0]],
+        packed[1],
+        packed[2],
+        packed[3],
+        packed[4],
+    )
+
+
+def _gather_crops(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    indices: list[int],
+    y0s: list[int],
+    x0s: list[int],
+    crop_h: int,
+    crop_w: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather ``(M, crop_h, crop_w)`` crops for samples sharing uniform crop size."""
+    dev = pred.device
+    idx_t = torch.tensor(indices, device=dev, dtype=torch.long)
+    y0_t = torch.tensor(y0s, device=dev, dtype=torch.long)
+    x0_t = torch.tensor(x0s, device=dev, dtype=torch.long)
+    yy = y0_t[:, None, None] + torch.arange(crop_h, device=dev)[None, :, None]
+    xx = x0_t[:, None, None] + torch.arange(crop_w, device=dev)[None, None, :]
+    return pred[idx_t[:, None, None], 0, yy, xx], target[idx_t[:, None, None], 0, yy, xx], idx_t
+
+
+def _sample_weights_for(
+    sample_weight: torch.Tensor | None,
+    idx_t: torch.Tensor,
+    like: torch.Tensor,
+) -> torch.Tensor:
+    """Return non-negative weights for ``idx_t`` (clamped at 0; no CPU sync)."""
+    if sample_weight is None:
+        return like.new_ones((idx_t.shape[0],))
+    w = sample_weight[idx_t].to(dtype=like.dtype)
+    return torch.where(w > 0.0, w, w.new_zeros(()))
+
+
 def masked_l1_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
@@ -35,12 +92,14 @@ def masked_l1_loss(
     if sample_weight is None:
         return err.sum() / mask.sum().clamp_min(1.0)
     w = sample_weight.to(dtype=err.dtype)
-    if float(w.sum().detach().item()) <= 0.0:
-        return pred.new_zeros(())
     w_b = w.reshape(-1, *([1] * (err.ndim - 1)))
     per_sample_hole = mask.reshape(mask.shape[0], -1).sum(dim=1).clamp_min(1.0)
-    denom = (per_sample_hole * w).sum().clamp_min(1.0)
-    return (err * w_b).sum() / denom
+    denom = (per_sample_hole * w).sum()
+    return torch.where(
+        w.sum() > 0.0,
+        (err * w_b).sum() / denom.clamp_min(1.0),
+        pred.new_zeros(()),
+    )
 
 
 def masked_charbonnier_loss(
@@ -58,12 +117,14 @@ def masked_charbonnier_loss(
     if sample_weight is None:
         return err.sum() / mask.sum().clamp_min(1.0)
     w = sample_weight.to(dtype=err.dtype)
-    if float(w.sum().detach().item()) <= 0.0:
-        return pred.new_zeros(())
     w_b = w.reshape(-1, *([1] * (err.ndim - 1)))
     per_sample_hole = mask.reshape(mask.shape[0], -1).sum(dim=1).clamp_min(1.0)
-    denom = (per_sample_hole * w).sum().clamp_min(1.0)
-    return (err * w_b).sum() / denom
+    denom = (per_sample_hole * w).sum()
+    return torch.where(
+        w.sum() > 0.0,
+        (err * w_b).sum() / denom.clamp_min(1.0),
+        pred.new_zeros(()),
+    )
 
 
 def _hole_bbox(mask_2d: torch.Tensor) -> tuple[int, int, int, int] | None:
@@ -145,6 +206,7 @@ def stratum_corr_loss(
     mask: torch.Tensor,
     sample_weight: torch.Tensor | None = None,
     max_stratum: int | None = None,
+    hole_bboxes: HoleBBoxes | None = None,
 ) -> torch.Tensor:
     """``1 - mean_k Pearson(diag_k)`` over the hole crop (differentiable HiCRep/SCC).
 
@@ -152,16 +214,92 @@ def stratum_corr_loss(
     by the near-diagonal band; correlating each distance stratum separately keeps the
     far-from-diagonal structure in the objective.
     """
+    has_hole, y0s, y1s, x0s, x1s = (
+        extract_hole_bboxes(mask) if hole_bboxes is None else hole_bboxes
+    )
+    valid_idx: list[int] = []
+    valid_y0: list[int] = []
+    valid_x0: list[int] = []
+    shapes: set[tuple[int, int]] = set()
+    for i in range(pred.shape[0]):
+        if not has_hole[i]:
+            continue
+        ch = y1s[i] - y0s[i]
+        cw = x1s[i] - x0s[i]
+        if min(ch, cw) < 4:
+            continue
+        valid_idx.append(i)
+        valid_y0.append(y0s[i])
+        valid_x0.append(x0s[i])
+        shapes.add((ch, cw))
+
+    if not valid_idx:
+        return pred.new_zeros(())
+
+    if len(shapes) == 1:
+        ch, cw = next(iter(shapes))
+        p_crop, t_crop, idx_t = _gather_crops(
+            pred, target, valid_idx, valid_y0, valid_x0, ch, cw
+        )
+        w_v = _sample_weights_for(sample_weight, idx_t, pred)
+        dev = pred.device
+        total_d = ch + cw - 1
+        r_idx = torch.arange(ch, device=dev)[:, None]
+        c_idx = torch.arange(cw, device=dev)[None, :]
+        d_idx = c_idx + (ch - 1 - r_idx)
+
+        p_pad = p_crop.new_zeros((len(valid_idx), ch, total_d))
+        t_pad = t_crop.new_zeros((len(valid_idx), ch, total_d))
+        p_pad[:, r_idx, d_idx] = p_crop
+        t_pad[:, r_idx, d_idx] = t_crop
+
+        valid_map = pred.new_zeros((1, ch, total_d))
+        valid_map[:, r_idx, d_idx] = 1.0
+        n_k = valid_map.sum(dim=1)  # (1, total_d)
+        k_vals = torch.arange(total_d, device=dev) - (ch - 1)
+        keep_col = n_k[0] >= 3
+        if max_stratum is not None:
+            keep_col = keep_col & (k_vals.abs() < int(max_stratum))
+        if not bool(keep_col.any().item()):
+            return pred.new_zeros(())
+
+        p_pad = p_pad[:, :, keep_col]
+        t_pad = t_pad[:, :, keep_col]
+        valid_f = valid_map[:, :, keep_col]
+        n_k_f = n_k[:, keep_col].unsqueeze(1)  # (1, 1, D_v)
+
+        p_mean = p_pad.sum(dim=1, keepdim=True) / n_k_f
+        t_mean = t_pad.sum(dim=1, keepdim=True) / n_k_f
+        pk = (p_pad - p_mean) * valid_f
+        tk = (t_pad - t_mean) * valid_f
+        p_norm = pk.norm(dim=1)
+        t_norm = tk.norm(dim=1)
+        good = t_norm >= 1e-6
+        denom = (p_norm * t_norm).clamp_min(1e-8)
+        corr = torch.where(good, (pk * tk).sum(dim=1) / denom, pred.new_zeros(()))
+        good_count = good.sum(dim=1)
+        has_corrs = good_count > 0
+        sample_loss = torch.where(
+            has_corrs,
+            1.0 - corr.sum(dim=1) / good_count.clamp_min(1),
+            pred.new_zeros(()),
+        )
+        eff_w = torch.where(has_corrs & (w_v > 0.0), w_v, pred.new_zeros(()))
+        eff_sum = eff_w.sum()
+        return torch.where(
+            eff_sum > 0.0,
+            (sample_loss * eff_w).sum() / eff_sum.clamp_min(1.0),
+            pred.new_zeros(()),
+        )
+
     losses: list[torch.Tensor] = []
     weights: list[torch.Tensor] = []
-    for i in range(pred.shape[0]):
+    for i in valid_idx:
         w_i = pred.new_ones(()) if sample_weight is None else sample_weight[i]
         if float(w_i.detach().item()) <= 0.0:
             continue
-        crop = _crop_hole_rect(pred, target, mask, i, min_size=4)
-        if crop is None:
-            continue
-        p, t = crop
+        p = pred[i, 0, y0s[i] : y1s[i], x0s[i] : x1s[i]]
+        t = target[i, 0, y0s[i] : y1s[i], x0s[i] : x1s[i]]
         corrs: list[torch.Tensor] = []
         for k in _strata_offsets(*p.shape):
             if max_stratum is not None and abs(k) >= int(max_stratum):
@@ -174,7 +312,7 @@ def stratum_corr_loss(
             tk = tk - tk.mean()
             t_norm = tk.norm()
             if float(t_norm.detach().item()) < 1e-6:
-                continue  # constant GT stratum: correlation undefined
+                continue
             corrs.append((pk * tk).sum() / (pk.norm() * t_norm).clamp_min(1e-8))
         if not corrs:
             continue
@@ -237,25 +375,49 @@ def insulation_loss(
     mask: torch.Tensor,
     window: int = 8,
     sample_weight: torch.Tensor | None = None,
+    hole_bboxes: HoleBBoxes | None = None,
 ) -> torch.Tensor:
     """L1 between insulation-score profiles of the hole crop (TAD boundary fidelity)."""
-    losses: list[torch.Tensor] = []
-    weights: list[torch.Tensor] = []
+    has_hole, y0s, y1s, x0s, x1s = (
+        extract_hole_bboxes(mask) if hole_bboxes is None else hole_bboxes
+    )
+    min_sz = 2 * window + 1
+    by_size: dict[int, tuple[list[int], list[int]]] = {}
     for i in range(pred.shape[0]):
-        w_i = pred.new_ones(()) if sample_weight is None else sample_weight[i]
-        if float(w_i.detach().item()) <= 0.0:
+        if not has_hole[i]:
             continue
-        crop = _crop_hole_on_diagonal(pred, target, mask, i, min_size=2 * window + 1)
-        if crop is None:
+        a = max(y0s[i], x0s[i])
+        b = min(y1s[i], x1s[i])
+        s = b - a
+        if s < min_sz:
             continue
-        p, t = crop
-        losses.append(
-            (_insulation_profile(p, window) - _insulation_profile(t, window))
-            .abs()
-            .mean()
-        )
-        weights.append(w_i.to(dtype=pred.dtype))
-    return _reduce_per_sample(losses, weights, pred)
+        idxs, a_list = by_size.setdefault(s, ([], []))
+        idxs.append(i)
+        a_list.append(a)
+
+    if not by_size:
+        return pred.new_zeros(())
+
+    kernel = pred.new_ones(1, 1, window, window) / float(window * window)
+    loss_parts: list[torch.Tensor] = []
+    weight_parts: list[torch.Tensor] = []
+    for s, (idxs, a_list) in by_size.items():
+        p_crop, t_crop, idx_t = _gather_crops(pred, target, idxs, a_list, a_list, s, s)
+        box_p = F.conv2d(p_crop.unsqueeze(1), kernel)
+        box_t = F.conv2d(t_crop.unsqueeze(1), kernel)
+        prof_p = torch.diagonal(box_p[:, 0], offset=window, dim1=-2, dim2=-1)
+        prof_t = torch.diagonal(box_t[:, 0], offset=window, dim1=-2, dim2=-1)
+        loss_parts.append((prof_p - prof_t).abs().mean(dim=1))
+        weight_parts.append(_sample_weights_for(sample_weight, idx_t, pred))
+
+    all_losses = loss_parts[0] if len(loss_parts) == 1 else torch.cat(loss_parts, dim=0)
+    all_weights = weight_parts[0] if len(weight_parts) == 1 else torch.cat(weight_parts, dim=0)
+    w_sum = all_weights.sum()
+    return torch.where(
+        w_sum > 0.0,
+        (all_losses * all_weights).sum() / w_sum.clamp_min(1.0),
+        pred.new_zeros(()),
+    )
 
 
 _SOBEL_X = torch.tensor(
@@ -278,12 +440,14 @@ def gradient_loss(
     if sample_weight is None:
         return err.sum() / mask.sum().clamp_min(1.0)
     w = sample_weight.to(dtype=err.dtype)
-    if float(w.sum().detach().item()) <= 0.0:
-        return pred.new_zeros(())
     w_b = w.reshape(-1, *([1] * (err.ndim - 1)))
     per_sample_hole = mask.reshape(mask.shape[0], -1).sum(dim=1).clamp_min(1.0)
-    denom = (per_sample_hole * w).sum().clamp_min(1.0)
-    return (err * w_b).sum() / denom
+    denom = (per_sample_hole * w).sum()
+    return torch.where(
+        w.sum() > 0.0,
+        (err * w_b).sum() / denom.clamp_min(1.0),
+        pred.new_zeros(()),
+    )
 
 
 def spectral_loss(
@@ -329,32 +493,81 @@ def _ssim_1ch(
     return (num / den.clamp_min(1e-8)).mean()
 
 
+def _ssim_1ch_per_sample(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    data_range: float = 1.0,
+) -> torch.Tensor:
+    """Differentiable SSIM for ``(B,1,H,W)``; returns ``(B,)`` scores in ``[0,1]``."""
+    c1 = (0.01 * data_range) ** 2
+    c2 = (0.03 * data_range) ** 2
+    mu_x = F.avg_pool2d(pred, 3, 1, 1)
+    mu_y = F.avg_pool2d(target, 3, 1, 1)
+    sigma_x = F.avg_pool2d(pred * pred, 3, 1, 1) - mu_x * mu_x
+    sigma_y = F.avg_pool2d(target * target, 3, 1, 1) - mu_y * mu_y
+    sigma_xy = F.avg_pool2d(pred * target, 3, 1, 1) - mu_x * mu_y
+    num = (2 * mu_x * mu_y + c1) * (2 * sigma_xy + c2)
+    den = (mu_x * mu_x + mu_y * mu_y + c1) * (sigma_x + sigma_y + c2)
+    return (num / den.clamp_min(1e-8)).mean(dim=(1, 2, 3))
+
+
 def masked_ssim_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
     mask: torch.Tensor,
     sample_weight: torch.Tensor | None = None,
     data_range: float = 1.0,
+    hole_bboxes: HoleBBoxes | None = None,
 ) -> torch.Tensor:
     """``1 - SSIM`` on each sample's hole bbox; optional per-sample weights.
 
     Known pixels match under ``_compose``, so full-image SSIM is misleading —
     this crops to the hole so the structure signal tracks masked SSIM.
     """
-    b = pred.shape[0]
+    has_hole, y0s, y1s, x0s, x1s = (
+        extract_hole_bboxes(mask) if hole_bboxes is None else hole_bboxes
+    )
+    valid_idx: list[int] = []
+    valid_y0: list[int] = []
+    valid_x0: list[int] = []
+    shapes: set[tuple[int, int]] = set()
+    for i in range(pred.shape[0]):
+        if not has_hole[i]:
+            continue
+        ch = y1s[i] - y0s[i]
+        cw = x1s[i] - x0s[i]
+        valid_idx.append(i)
+        valid_y0.append(y0s[i])
+        valid_x0.append(x0s[i])
+        shapes.add((ch, cw))
+
+    if not valid_idx:
+        return pred.new_zeros(())
+
+    if len(shapes) == 1:
+        ch, cw = next(iter(shapes))
+        if ch >= 3 and cw >= 3:
+            p_crop, t_crop, idx_t = _gather_crops(
+                pred, target, valid_idx, valid_y0, valid_x0, ch, cw
+            )
+            w_v = _sample_weights_for(sample_weight, idx_t, pred)
+            sample_loss = 1.0 - _ssim_1ch_per_sample(
+                p_crop.unsqueeze(1), t_crop.unsqueeze(1), data_range=data_range
+            )
+            w_sum = w_v.sum()
+            return torch.where(
+                w_sum > 0.0,
+                (sample_loss * w_v).sum() / w_sum.clamp_min(1.0),
+                pred.new_zeros(()),
+            )
+
     losses: list[torch.Tensor] = []
     weights: list[torch.Tensor] = []
-    for i in range(b):
+    for i in valid_idx:
         w_i = pred.new_ones(()) if sample_weight is None else sample_weight[i]
         if float(w_i.detach().item()) <= 0.0:
             continue
-        m = mask[i, 0] > 0.5
-        if not bool(m.any().item()):
-            continue
-        ys = m.any(dim=1).nonzero(as_tuple=False).squeeze(1)
-        xs = m.any(dim=0).nonzero(as_tuple=False).squeeze(1)
-        y0, y1 = int(ys[0].item()), int(ys[-1].item()) + 1
-        x0, x1 = int(xs[0].item()), int(xs[-1].item()) + 1
+        y0, y1, x0, x1 = y0s[i], y1s[i], x0s[i], x1s[i]
         if (y1 - y0) < 3 or (x1 - x0) < 3:
             hole = mask[i : i + 1]
             losses.append(masked_mse_loss(pred[i : i + 1], target[i : i + 1], hole))
@@ -434,6 +647,23 @@ class AdversarialLoss(nn.Module):
         if real_logits is None:
             return self.g_loss(fake_logits, sample_weight)
         return self.d_loss(real_logits, fake_logits, sample_weight)
+
+
+def feature_matching_loss(
+    fake_feats: list[torch.Tensor],
+    real_feats: list[torch.Tensor],
+    sample_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Mean per-layer L1 between D features on fake vs real; optional per-sample weights."""
+    total = fake_feats[0].new_zeros(())
+    for f, r in zip(fake_feats, real_feats):
+        err = (f.float() - r.detach().float()).abs().flatten(1).mean(dim=1)
+        if sample_weight is None:
+            total = total + err.mean()
+        else:
+            w = sample_weight.to(err.dtype)
+            total = total + (err * w).sum() / w.sum().clamp_min(1.0)
+    return total / max(1, len(fake_feats))
 
 
 def r1_penalty(

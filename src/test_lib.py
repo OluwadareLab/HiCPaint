@@ -27,12 +27,10 @@ METRIC_FIELDS = [
     "dataset",
     "chromosome",
     "n",
-    "psnr",
     "psnr_masked",
-    "ssim",
     "ssim_masked",
-    "fid",
     "fid_masked",
+    "hicrep_masked",
 ]
 
 _CHR_RE = re.compile(r"(?:^|/)(chr(?:\d+|X|Y|M|MT))(?:/|$)", re.IGNORECASE)
@@ -111,10 +109,28 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--checkpoint", type=str, default=d["checkpoint"])
     p.add_argument("--dataset-dict", type=str, default=d["dataset_dict"])
     p.add_argument(
+        "--train-records",
+        type=str,
+        default=d["train_records"],
+        help="Exclusive train record file from config.",
+    )
+    p.add_argument(
+        "--val-records",
+        type=str,
+        default=d["val_records"],
+        help="Exclusive val record file from config.",
+    )
+    p.add_argument(
+        "--test-records",
+        type=str,
+        default=d["test_records"],
+        help="Exclusive test record file from config.",
+    )
+    p.add_argument(
         "--record-file",
         type=str,
         default=None,
-        help="Override record list; default = {dataset_dict}.{split}",
+        help="Override record list; default = config file.{split}_records.",
     )
     p.add_argument("--img-dir", type=str, default=d["img_dir"])
     p.add_argument("--output-dir", type=str, default=d["output_dir"])
@@ -133,6 +149,21 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--mask-placement", choices=MASK_PLACEMENTS, default=d["mask_placement"]
     )
     p.add_argument("--subset-fraction", type=float, default=d["subset_fraction"])
+    p.add_argument(
+        "--max-zero-frac",
+        type=float,
+        default=0.5,
+        help="Drop maps with zero fraction > MAX_ZERO_FRAC (default 0.5; >= 1.0 disables).",
+    )
+    p.add_argument(
+        "--no-filter",
+        "--no-filter-sparse",
+        "--no-filter-test-sparse",
+        dest="max_zero_frac",
+        action="store_const",
+        const=1.0,
+        help="Disable sparsity filtering (keep all samples).",
+    )
     p.add_argument("--image-size", type=int, default=d["image_size"])
     p.add_argument("--patch-size", type=int, default=d["patch_size"])
     p.add_argument("--hidden-size", type=int, default=d["hidden_size"])
@@ -179,7 +210,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--viz-name", type=str, default=d["viz_name"])
     args = p.parse_args(argv)
     if not args.record_file:
-        args.record_file = f"{args.dataset_dict}.{args.split}"
+        split_records = {
+            "train": args.train_records,
+            "val": args.val_records,
+            "test": args.test_records,
+        }
+        args.record_file = split_records[args.split] or f"{args.dataset_dict}.{args.split}"
     return args
 
 
@@ -213,7 +249,12 @@ def load_model(args: argparse.Namespace, device: torch.device) -> DiffusionTrans
         lg_pool=args.lg_pool,
         conv_head_blocks=args.conv_head_blocks,
     ).to(device)
-    model.load_state_dict(state)
+    state = {
+        k: v
+        for k, v in state.items()
+        if k not in ("pos_embed", "structure_pos_embed")
+    }
+    model.load_state_dict(state, strict=False)
     model.eval()
     return model
 
@@ -285,10 +326,16 @@ def run_inference(args: argparse.Namespace) -> None:
 
     log_path = os.path.join(args.output_dir, "inference.log")
     metrics_csv = os.path.join(args.output_dir, "inference_metrics.csv")
+    max_zero_frac = float(args.max_zero_frac)
+    if not (0.0 <= max_zero_frac <= 1.0):
+        raise ValueError(f"max_zero_frac must be in [0, 1], got {max_zero_frac}")
+    sparse_desc = (
+        f"max_zero_frac={max_zero_frac:g}" if max_zero_frac < 1.0 else "sparse=all"
+    )
     write_log(
         f"device={device} checkpoint={args.checkpoint} split={args.split} "
         f"prediction={args.prediction} infer_t={args.infer_t} "
-        f"subset_fraction={args.subset_fraction} "
+        f"subset_fraction={args.subset_fraction} {sparse_desc} "
         f"mask_placement={args.mask_placement} "
         f"viz_per_chromosome={args.viz_per_chromosome} "
         f"save_npy={int(bool(args.save_npy))}",
@@ -305,6 +352,7 @@ def run_inference(args: argparse.Namespace) -> None:
         seed=args.seed,
         deterministic_masks=True,
         subset_fraction=float(args.subset_fraction),
+        max_zero_frac=max_zero_frac,
     )
     n_all = len(ds)
     if n_all <= 0:
@@ -416,12 +464,10 @@ def run_inference(args: argparse.Namespace) -> None:
     def _log_metrics(label: str, count: int, metrics: Dict[str, float]) -> None:
         write_log(
             f"{label} n={count} "
-            f"psnr={metrics.get('psnr', float('nan')):.4f} "
             f"psnr_masked={metrics.get('psnr_masked', float('nan')):.4f} "
-            f"ssim={metrics.get('ssim', float('nan')):.4f} "
             f"ssim_masked={metrics.get('ssim_masked', float('nan')):.4f} "
-            f"fid={metrics.get('fid', float('nan')):.4f} "
-            f"fid_masked={metrics.get('fid_masked', float('nan')):.4f}",
+            f"fid_masked={metrics.get('fid_masked', float('nan')):.4f} "
+            f"hicrep_masked={metrics.get('hicrep_masked', float('nan')):.4f}",
             log_path,
         )
 

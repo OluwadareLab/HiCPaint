@@ -5,6 +5,7 @@ import contextlib
 import math
 import os
 import shutil
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,10 +17,17 @@ from torch.utils.data import DataLoader, DistributedSampler
 from tqdm import tqdm
 
 from src.configs import DEFAULT_CONFIG_PATH, config_to_train_defaults, load_config
-from src.data_loader.load_data import MASK_PLACEMENTS, CustomDataset, ImageDataset
+from src.data_loader.load_data import (
+    MASK_PLACEMENTS,
+    CustomDataset,
+    ImageDataset,
+    dataloader_worker_init,
+)
 from src.loss import (
     AdversarialLoss,
     distance_weighted_loss,
+    extract_hole_bboxes,
+    feature_matching_loss,
     gradient_loss,
     insulation_loss,
     masked_charbonnier_loss,
@@ -41,7 +49,7 @@ from src.utils import (
     cleanup_distributed,
     init_distributed,
     is_main_process,
-    plot_train_val_loss,
+    plot_train_val_errors,
     select_fixed_indices,
     unwrap_model,
     visualize_gt_masked_pred,
@@ -49,8 +57,34 @@ from src.utils import (
 )
 
 
+def _resolve_split_records(
+    record_prefix: Optional[str],
+    train_records: Optional[str],
+    val_records: Optional[str],
+    test_records: Optional[str],
+) -> Dict[str, str]:
+    """Map each split to its exclusive record file (no internal train split)."""
+    explicit = {
+        "train": train_records,
+        "val": val_records,
+        "test": test_records,
+    }
+    resolved: Dict[str, str] = {}
+    for split, path in explicit.items():
+        if path:
+            resolved[split] = str(path)
+        elif record_prefix:
+            resolved[split] = f"{record_prefix}.{split}"
+        else:
+            raise ValueError(
+                f"Missing {split} records: set file.{split}_records in config "
+                "or pass --train-records/--val-records/--test-records "
+                "(or --record-prefix)."
+            )
+    return resolved
+
+
 def build_dataloaders(
-    record_prefix: str,
     img_dir: str,
     batch_size: int,
     image_size: int = 256,
@@ -59,11 +93,26 @@ def build_dataloaders(
     num_workers: int = 4,
     seed: int = 42,
     subset_fraction: float = 1.0,
+    test_max_zero_frac: float = 0.5,
     distributed: bool = False,
     rank: int = 0,
     world_size: int = 1,
+    record_prefix: Optional[str] = None,
+    train_records: Optional[str] = None,
+    val_records: Optional[str] = None,
+    test_records: Optional[str] = None,
+    log_path: Optional[str] = None,
 ) -> Tuple[Dict[str, DataLoader], Dict[str, Optional[DistributedSampler]]]:
-    """Build train / val / test loaders; optional DistributedSampler on train."""
+    """Build loaders from exclusive .train/.val/.test files (no internal split)."""
+    test_zf = float(test_max_zero_frac)
+    if not (0.0 <= test_zf <= 1.0):
+        raise ValueError(f"test_max_zero_frac must be in [0, 1], got {test_zf}")
+    split_files = _resolve_split_records(
+        record_prefix=record_prefix,
+        train_records=train_records,
+        val_records=val_records,
+        test_records=test_records,
+    )
     loaders: Dict[str, DataLoader] = {}
     samplers: Dict[str, Optional[DistributedSampler]] = {}
     for split, shuffle, deterministic in (
@@ -71,11 +120,13 @@ def build_dataloaders(
         ("val", False, True),
         ("test", False, True),
     ):
-        record_file = f"{record_prefix}.{split}"
+        record_file = split_files[split]
         if not os.path.isfile(record_file):
             raise FileNotFoundError(f"Missing record file: {record_file}")
         # Different seed offset per split so subsets don't share the same indices.
         split_seed = int(seed) + {"train": 0, "val": 1, "test": 2}[split]
+        max_zero_frac = test_zf if split == "test" else 0.5
+        split_t0 = time.perf_counter()
         dataset: ImageDataset = CustomDataset(
             record_file=record_file,
             img_dir=img_dir,
@@ -86,6 +137,8 @@ def build_dataloaders(
             deterministic_masks=deterministic,
             image_size=image_size,
             subset_fraction=subset_fraction,
+            max_zero_frac=max_zero_frac,
+            verbose=False,
         )
         sampler: Optional[DistributedSampler] = None
         if distributed and split == "train":
@@ -96,16 +149,29 @@ def build_dataloaders(
                 shuffle=True,
                 seed=seed,
             )
-        loaders[split] = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=(shuffle and sampler is None),
-            sampler=sampler,
-            num_workers=num_workers,
-            pin_memory=True,
-            drop_last=(split == "train"),
-        )
+        loader_kwargs = {
+            "batch_size": batch_size,
+            "shuffle": shuffle and sampler is None and len(dataset) > 0,
+            "sampler": sampler,
+            "num_workers": num_workers,
+            "pin_memory": True,
+            "drop_last": split == "train",
+        }
+        if num_workers > 0:
+            loader_kwargs["persistent_workers"] = True
+            loader_kwargs["prefetch_factor"] = 4
+            loader_kwargs["worker_init_fn"] = dataloader_worker_init
+        loaders[split] = DataLoader(dataset, **loader_kwargs)
         samplers[split] = sampler
+        if is_main_process(rank):
+            elapsed = time.perf_counter() - split_t0
+            n_samples = len(dataset)
+            n_batches = len(loaders[split])
+            write_log(
+                f"  {split:<5} | {n_samples:>7,} samples ({n_batches:>5,} batches) | "
+                f"{_format_duration(elapsed):>6} | {record_file}",
+                log_path,
+            )
     return loaders, samplers
 
 
@@ -127,7 +193,9 @@ def _prepare_batch(
     return gt, mask, masked, structure
 
 
-def _model_input(x_t: torch.Tensor, mask: torch.Tensor, masked: torch.Tensor) -> torch.Tensor:
+def _model_input(
+    x_t: torch.Tensor, mask: torch.Tensor, masked: torch.Tensor
+) -> torch.Tensor:
     """Blind DiT input: noisy hole map + mask + known pixels (no clean gt)."""
     return torch.cat([x_t, mask, masked], dim=1)
 
@@ -136,7 +204,9 @@ def _pred_channels(model_out: torch.Tensor, gt_channels: int = 1) -> torch.Tenso
     return model_out[:, :gt_channels]
 
 
-def _compose(mask: torch.Tensor, masked: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
+def _compose(
+    mask: torch.Tensor, masked: torch.Tensor, x0: torch.Tensor
+) -> torch.Tensor:
     return ((1.0 - mask) * masked + mask * x0).clamp(0.0, 1.0)
 
 
@@ -200,11 +270,134 @@ class LossConfig:
     struct_t_max_frac: float = 1.0
     adv_weight: float = 0.05
     adv_t_max_frac: float = 1.0
+    adaptive_adv: bool = False
+    adv_lambda_max: float = 1.0e4
+    fm_weight: float = 0.0
     min_snr_gamma: float = 0.0
     high_t_bias: float = 0.0
     zero_hole_prob: float = 0.0
     d_r1_gamma: float = 10.0
     d_r1_every: int = 16
+
+
+def _enabled_error_specs(loss_cfg: LossConfig) -> List[Tuple[str, str]]:
+    """Ordered ``(key, title)`` pairs for all enabled train/val error metrics."""
+    specs: List[Tuple[str, str]] = [("mse", "Masked MSE")]
+    if loss_cfg.charbonnier_weight > 0:
+        specs.append(("base", "Charbonnier Loss"))
+    if loss_cfg.x0_l1_weight > 0:
+        specs.append(("x0_l1", "x0 L1 Loss"))
+    if loss_cfg.ssim_weight > 0:
+        specs.append(("ssim", "Masked SSIM Loss"))
+    if loss_cfg.strat_weight > 0:
+        specs.append(("strat", "Stratum Corr Loss"))
+    if loss_cfg.insulation_weight > 0:
+        specs.append(("insul", "Insulation Loss"))
+    if loss_cfg.grad_weight > 0:
+        specs.append(("grad", "Gradient Loss"))
+    if loss_cfg.dist_weight > 0:
+        specs.append(("dist", "Distance Loss"))
+    if loss_cfg.spectral_weight > 0:
+        specs.append(("spec", "Spectral Loss"))
+    specs.append(("rec", "Total Rec Loss"))
+    return specs
+
+
+def _compute_rec_losses(
+    base_pred: torch.Tensor,
+    base_target: torch.Tensor,
+    pred: torch.Tensor,
+    gt: torch.Tensor,
+    mask: torch.Tensor,
+    t: torch.Tensor,
+    schedule: DiffusionSchedule,
+    prediction: str,
+    cfg: LossConfig,
+    hole_bboxes: Any,
+    use_ssim: bool,
+    use_struct: bool,
+) -> Dict[str, torch.Tensor]:
+    """Compute base + enabled SSIM/structure reconstruction losses."""
+    use_ssim_active = bool(use_ssim) and cfg.ssim_weight > 0
+    use_struct_active = bool(use_struct)
+    use_x0_l1 = cfg.x0_l1_weight > 0
+    n_t = schedule.num_timesteps
+    snr_w = schedule.min_snr_weights(t, cfg.min_snr_gamma, prediction)
+    ssim_w = (t <= int(cfg.ssim_t_max_frac * n_t)).float() if use_ssim_active else None
+    struct_w = (
+        (t <= int(cfg.struct_t_max_frac * n_t)).float() if use_struct_active else None
+    )
+    x0_l1_w = (t <= int(cfg.x0_l1_t_max_frac * n_t)).float() if use_x0_l1 else None
+
+    loss_mse = masked_mse_loss(base_pred, base_target, mask)
+    loss_base = masked_charbonnier_loss(
+        base_pred,
+        base_target,
+        mask,
+        eps=cfg.charbonnier_eps,
+        sample_weight=snr_w,
+    )
+    zero = pred.new_zeros(())
+    loss_x0_l1 = (
+        masked_l1_loss(pred, gt, mask, sample_weight=x0_l1_w) if use_x0_l1 else zero
+    )
+    loss_ssim = (
+        masked_ssim_loss(
+            pred, gt, mask, sample_weight=ssim_w, hole_bboxes=hole_bboxes
+        )
+        if use_ssim_active
+        else zero
+    )
+    loss_strat = zero
+    loss_insul = zero
+    loss_grad = zero
+    loss_dist = zero
+    loss_spec = zero
+    if use_struct_active:
+        if cfg.strat_weight > 0:
+            loss_strat = stratum_corr_loss(
+                pred, gt, mask, sample_weight=struct_w, hole_bboxes=hole_bboxes
+            )
+        if cfg.insulation_weight > 0:
+            loss_insul = insulation_loss(
+                pred,
+                gt,
+                mask,
+                window=cfg.insulation_window,
+                sample_weight=struct_w,
+                hole_bboxes=hole_bboxes,
+            )
+        if cfg.grad_weight > 0:
+            loss_grad = gradient_loss(pred, gt, mask, sample_weight=struct_w)
+        if cfg.dist_weight > 0:
+            loss_dist = distance_weighted_loss(
+                pred, gt, mask, sample_weight=struct_w
+            )
+        if cfg.spectral_weight > 0:
+            loss_spec = spectral_loss(pred, gt, mask, sample_weight=struct_w)
+
+    loss_rec = (
+        cfg.charbonnier_weight * loss_base
+        + cfg.x0_l1_weight * loss_x0_l1
+        + cfg.ssim_weight * loss_ssim
+        + cfg.strat_weight * loss_strat
+        + cfg.insulation_weight * loss_insul
+        + cfg.grad_weight * loss_grad
+        + cfg.dist_weight * loss_dist
+        + cfg.spectral_weight * loss_spec
+    )
+    return {
+        "mse": loss_mse,
+        "base": loss_base,
+        "x0_l1": loss_x0_l1,
+        "ssim": loss_ssim,
+        "strat": loss_strat,
+        "insul": loss_insul,
+        "grad": loss_grad,
+        "dist": loss_dist,
+        "spec": loss_spec,
+        "rec": loss_rec,
+    }
 
 
 @torch.no_grad()
@@ -216,6 +409,9 @@ def evaluate(
     image_metrics: Optional[ValImageMetrics] = None,
     prediction: str = "x0",
     infer_t: int = -1,
+    loss_cfg: Optional[LossConfig] = None,
+    use_ssim: bool = False,
+    use_struct: bool = False,
 ) -> Dict[str, float]:
     """Val/test: train-matched hole loss + one-step image metrics."""
     model.eval()
@@ -226,7 +422,11 @@ def evaluate(
     total = 0.0
     total_infer = 0.0
     count = 0
-    for batch in tqdm(loader, desc="val", leave=False):
+    rec_sums: Dict[str, float] = {}
+    for batch in tqdm(loader, desc="Eval", leave=False):
+        hole_bboxes = (
+            extract_hole_bboxes(batch["mask"]) if loss_cfg is not None else None
+        )
         gt, mask, masked, structure = _prepare_batch(batch, device)
         b = gt.shape[0]
         # Deterministic low-discrepancy t (golden-ratio stride) for epoch-comparable val_loss.
@@ -240,12 +440,33 @@ def evaluate(
         out = raw(_model_input(x_t, mask, masked), t, y, structure=structure)
         if prediction == "x0":
             x0_pred = _pred_channels(out)
-            loss = masked_mse_loss(x0_pred, gt, mask)
+            base_pred, base_target = x0_pred, gt
         else:
             eps = _pred_channels(out)
-            loss = masked_mse_loss(eps, noise, mask)
+            base_pred, base_target = eps, noise
             x0_pred = schedule.predict_x0_from_eps(x_t, t, eps)
-        total += loss.item() * b
+        if loss_cfg is not None:
+            pred_comp = _compose(mask, masked, x0_pred)
+            rec = _compute_rec_losses(
+                base_pred=base_pred,
+                base_target=base_target,
+                pred=pred_comp,
+                gt=gt,
+                mask=mask,
+                t=t,
+                schedule=schedule,
+                prediction=prediction,
+                cfg=loss_cfg,
+                hole_bboxes=hole_bboxes,
+                use_ssim=use_ssim,
+                use_struct=use_struct,
+            )
+            loss_val = float(rec["mse"].item())
+            for k, v in rec.items():
+                rec_sums[k] = rec_sums.get(k, 0.0) + float(v.item()) * b
+        else:
+            loss_val = float(masked_mse_loss(base_pred, base_target, mask).item())
+        total += loss_val * b
         count += b
         if image_metrics is not None:
             pred = schedule.inpaint_onestep(
@@ -260,55 +481,227 @@ def evaluate(
             image_metrics.update(pred, gt, mask)
             total_infer += masked_mse_loss(pred, gt, mask).item() * b
 
-    metrics: Dict[str, float] = {"val_loss": total / max(1, count)}
+    denom = max(1, count)
+    metrics: Dict[str, float] = {"val_loss": total / denom}
+    for k, s in rec_sums.items():
+        metrics[f"val_{k}"] = s / denom
     if image_metrics is not None:
-        metrics["val_loss_infer"] = total_infer / max(1, count)
-    if image_metrics is not None:
+        metrics["val_loss_infer"] = total_infer / denom
         metrics.update(image_metrics.compute())
     return metrics
 
 
-def train_one_epoch(
+def _format_duration(seconds: float) -> str:
+    """Format elapsed seconds into a compact human-readable duration."""
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    return f"{minutes}m {secs:02d}s"
+
+
+def _device_summary(device: torch.device, distributed: bool, world_size: int) -> str:
+    """Describe compute device and GPU topology for log headers."""
+    if device.type == "cuda" and torch.cuda.is_available():
+        name = torch.cuda.get_device_name(device)
+        gpus = f"{world_size}x GPU DDP" if distributed else "1x GPU"
+        return f"cuda ({name}, {gpus})"
+    return str(device)
+
+
+def _format_loss_summary(args: argparse.Namespace) -> str:
+    """Summarize enabled loss terms and MSE unlock thresholds."""
+    parts = [f"charbonnier={float(args.charbonnier_weight):g}"]
+    if float(args.x0_l1_weight) > 0:
+        parts.append(f"x0_l1={float(args.x0_l1_weight):g}")
+    if float(args.ssim_weight) > 0:
+        w = float(args.ssim_weight)
+        thr = float(args.ssim_mse_threshold)
+        parts.append(f"ssim={w:g} (unlock<={thr:g})")
+    for name, attr in (
+        ("strat", "strat_weight"),
+        ("insul", "insulation_weight"),
+        ("grad", "grad_weight"),
+        ("dist", "dist_weight"),
+        ("spec", "spectral_weight"),
+    ):
+        val = float(getattr(args, attr))
+        if val > 0:
+            parts.append(f"{name}={val:g}")
+    if float(args.adv_weight) > 0:
+        w = float(args.adv_weight)
+        thr = float(args.adv_mse_threshold)
+        parts.append(f"adv={w:g} (unlock<={thr:g})")
+        if float(args.fm_weight) > 0:
+            parts.append(f"fm={float(args.fm_weight):g}")
+    return " | ".join(parts)
+
+
+def _active_stages(
+    loss_cfg: LossConfig,
+    ssim_unlocked: bool,
+    struct_unlocked: bool,
+    adv_unlocked: bool,
+) -> str:
+    """Return '+'-joined list of loss stages active in the current epoch."""
+    stages = ["base"]
+    if ssim_unlocked and loss_cfg.ssim_weight > 0:
+        stages.append("ssim")
+    if struct_unlocked and any(
+        w > 0
+        for w in (
+            loss_cfg.strat_weight,
+            loss_cfg.insulation_weight,
+            loss_cfg.grad_weight,
+            loss_cfg.dist_weight,
+            loss_cfg.spectral_weight,
+        )
+    ):
+        stages.append("struct")
+    if adv_unlocked and loss_cfg.adv_weight > 0:
+        stages.append("adv")
+    return "+".join(stages)
+
+
+def _format_train_metrics(
+    metrics: Dict[str, float],
+    loss_cfg: LossConfig,
+    used_ssim: bool,
+    used_struct: bool,
+    used_adv: bool,
+) -> str:
+    """Format epoch training losses, omitting disabled or locked terms."""
+    parts = [
+        f"total={metrics['train_loss']:.4f}",
+        f"mse={metrics['train_mse']:.4f}",
+        f"base={metrics.get('train_base', float('nan')):.4f}",
+    ]
+    if loss_cfg.x0_l1_weight > 0:
+        parts.append(f"x0_l1={metrics.get('train_x0_l1', float('nan')):.4f}")
+    if used_ssim and loss_cfg.ssim_weight > 0:
+        parts.append(f"ssim={metrics.get('train_ssim', float('nan')):.4f}")
+    if used_struct:
+        for label, key, weight in (
+            ("strat", "train_strat", loss_cfg.strat_weight),
+            ("insul", "train_insul", loss_cfg.insulation_weight),
+            ("grad", "train_grad", loss_cfg.grad_weight),
+            ("dist", "train_dist", loss_cfg.dist_weight),
+            ("spec", "train_spec", loss_cfg.spectral_weight),
+        ):
+            if weight > 0:
+                parts.append(f"{label}={metrics.get(key, float('nan')):.4f}")
+    if used_adv and loss_cfg.adv_weight > 0:
+        adv_g = metrics.get("train_adv_g", float("nan"))
+        if loss_cfg.adaptive_adv:
+            lam = metrics.get("train_adv_lam", 1.0)
+            parts.append(f"adv_g={adv_g:.4f} (lam={lam:.1f})")
+        else:
+            parts.append(f"adv_g={adv_g:.4f}")
+        if loss_cfg.fm_weight > 0:
+            parts.append(f"fm={metrics.get('train_fm', float('nan')):.4f}")
+        parts.append(f"adv_d={metrics.get('train_adv_d', float('nan')):.4f}")
+    return " | ".join(parts)
+
+
+def _enable_fast_cuda(device: torch.device) -> None:
+    """Enable TF32 tensor-core math on CUDA without altering model/loss logic."""
+    if device.type != "cuda":
+        return
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+
+def _compile_dit_stages(raw_model: nn.Module) -> bool:
+    """Compile heavy DiT/FFC/conv_head submodules in-place.
+
+    Leaving ``decoder`` and ``hole_refine`` uncompiled keeps ``_adaptive_adv_lambda``
+    differentiating only through the output head instead of the whole trunk, and
+    in-place ``.compile()`` preserves ``state_dict()`` key names for EMA/checkpoints.
+    """
+    if not hasattr(torch, "compile"):
+        return False
+    for attr in ("ffc_encoder", "structure_ffc_encoder", "conv_head"):
+        sub = getattr(raw_model, attr, None)
+        if sub is not None:
+            sub.compile()
+    for list_attr in ("structure_blocks", "blocks", "cross_blocks", "lg_stage"):
+        lst = getattr(raw_model, list_attr, None)
+        if lst is not None:
+            for blk in lst:
+                blk.compile()
+    return True
+
+
+def _adaptive_adv_lambda(
+    loss_rec: torch.Tensor,
+    loss_adv: torch.Tensor,
+    last_weight: torch.Tensor,
+    lam_max: float,
+) -> torch.Tensor:
+    """VQGAN-style ``||grad rec|| / ||grad adv||`` at the generator's last layer."""
+    g_rec = torch.autograd.grad(loss_rec, last_weight, retain_graph=True)[0]
+    g_adv = torch.autograd.grad(loss_adv, last_weight, retain_graph=True)[0]
+    lam = g_rec.norm() / (g_adv.norm() + 1.0e-4)
+    return lam.clamp(0.0, lam_max).detach()
+
+
+def _infinite_batches(
+    loader: DataLoader,
+    sampler: Optional[DistributedSampler] = None,
+    start_epoch: int = 0,
+):
+    """Yield ``(batch, epoch_idx)`` forever, bumping sampler epoch each pass."""
+    epoch = int(start_epoch)
+    while True:
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        if hasattr(loader.dataset, "set_epoch"):
+            loader.dataset.set_epoch(epoch)
+        for batch in loader:
+            yield batch, epoch
+        epoch += 1
+
+
+def train_steps(
     model: nn.Module,
     disc: nn.Module,
-    loader: DataLoader,
+    batch_iter,
     schedule: DiffusionSchedule,
     optimizer_g: torch.optim.Optimizer,
     optimizer_d: torch.optim.Optimizer,
+    scheduler: Any,
     adv_loss: AdversarialLoss,
     device: torch.device,
-    epoch: int,
     grad_clip: float,
     loss_cfg: LossConfig,
+    num_steps: int,
+    global_step: int = 0,
     use_adv: bool = False,
     use_ssim: bool = False,
     use_struct: bool = False,
-    sampler: Optional[DistributedSampler] = None,
     prediction: str = "x0",
     ema: Optional[ModelEma] = None,
     amp_dtype: Optional[torch.dtype] = None,
-    global_step: int = 0,
+    log_every: int = 50,
+    max_steps: Optional[int] = None,
 ) -> Tuple[Dict[str, float], int]:
-    """One training epoch with blind inpainting (noise only in the hole)."""
+    """Run ``num_steps`` optimizer updates from a cycling batch iterator."""
     model.train()
     disc.train()
-    if sampler is not None:
-        sampler.set_epoch(epoch)
-    if hasattr(loader.dataset, "set_epoch"):
-        loader.dataset.set_epoch(epoch)
 
     cfg = loss_cfg
     use_adv = bool(use_adv) and cfg.adv_weight > 0
     use_ssim = bool(use_ssim) and cfg.ssim_weight > 0
     use_struct = bool(use_struct)
-    use_x0_l1 = cfg.x0_l1_weight > 0
     t_max_adv = int(cfg.adv_t_max_frac * schedule.num_timesteps)
-    t_max_ssim = int(cfg.ssim_t_max_frac * schedule.num_timesteps)
-    t_max_struct = int(cfg.struct_t_max_frac * schedule.num_timesteps)
-    t_max_x0_l1 = int(cfg.x0_l1_t_max_frac * schedule.num_timesteps)
+    total_target = int(max_steps) if max_steps is not None else None
 
-    sums: Dict[str, float] = {
-        k: 0.0
+    sums: Dict[str, torch.Tensor] = {
+        k: torch.zeros((), device=device, dtype=torch.float64)
         for k in (
             "mse",
             "base",
@@ -319,16 +712,27 @@ def train_one_epoch(
             "grad",
             "dist",
             "spec",
+            "rec",
             "adv_g",
+            "adv_lam",
+            "fm",
             "adv_d",
             "total",
         )
     }
     n_batches = 0
+    steps_done = 0
+    end_step = global_step + max(0, int(num_steps))
 
-    pbar = tqdm(loader, desc=f"train epoch {epoch}", leave=False)
+    pbar = tqdm(
+        total=max(0, int(num_steps)),
+        desc=f"steps {global_step + 1}-{end_step}",
+        leave=False,
+    )
 
-    for batch in pbar:
+    while steps_done < int(num_steps):
+        batch, _epoch = next(batch_iter)
+        hole_bboxes = extract_hole_bboxes(batch["mask"])
         gt, mask, masked, structure = _prepare_batch(batch, device)
         b = gt.shape[0]
         t = schedule.sample_timesteps(b, device, high_t_bias=cfg.high_t_bias)
@@ -336,16 +740,12 @@ def train_one_epoch(
         if prediction == "x0":
             x_t, t = schedule.apply_zero_hole(x_t, t, mask, masked, cfg.zero_hole_prob)
         y = torch.zeros(b, dtype=torch.long, device=device)
-        snr_w = schedule.min_snr_weights(t, cfg.min_snr_gamma, prediction)
         adv_w = (t <= t_max_adv).float() if use_adv else None
-        ssim_w = (t <= t_max_ssim).float() if use_ssim else None
-        struct_w = (t <= t_max_struct).float() if use_struct else None
-        x0_l1_w = (t <= t_max_x0_l1).float() if use_x0_l1 else None
+        has_adv = bool(adv_w.any().item()) if adv_w is not None else False
 
         optimizer_g.zero_grad(set_to_none=True)
         with _autocast(device, amp_dtype):
             out = model(_model_input(x_t, mask, masked), t, y, structure=structure)
-        # Losses stay fp32: SSIM/stratum/FFT terms are numerically touchy in bf16.
         out = out.float()
         if prediction == "x0":
             x0_pred = _pred_channels(out)
@@ -354,66 +754,63 @@ def train_one_epoch(
             eps = _pred_channels(out)
             base_pred, base_target = eps, noise
             x0_pred = schedule.predict_x0_from_eps(x_t, t, eps)
-        # Reported unweighted so the *_mse_threshold unlock gates stay comparable.
-        loss_mse = masked_mse_loss(base_pred, base_target, mask)
-        loss_base = masked_charbonnier_loss(
-            base_pred,
-            base_target,
-            mask,
-            eps=cfg.charbonnier_eps,
-            sample_weight=snr_w,
-        )
         pred = _compose(mask, masked, x0_pred)
+        rec = _compute_rec_losses(
+            base_pred=base_pred,
+            base_target=base_target,
+            pred=pred,
+            gt=gt,
+            mask=mask,
+            t=t,
+            schedule=schedule,
+            prediction=prediction,
+            cfg=cfg,
+            hole_bboxes=hole_bboxes,
+            use_ssim=use_ssim,
+            use_struct=use_struct,
+        )
+        loss_mse = rec["mse"]
+        loss_base = rec["base"]
+        loss_x0_l1 = rec["x0_l1"]
+        loss_ssim = rec["ssim"]
+        loss_strat = rec["strat"]
+        loss_insul = rec["insul"]
+        loss_grad = rec["grad"]
+        loss_dist = rec["dist"]
+        loss_spec = rec["spec"]
+        loss_rec = rec["rec"]
 
         zero = pred.new_zeros(())
-        loss_x0_l1 = (
-            masked_l1_loss(pred, gt, mask, sample_weight=x0_l1_w) if use_x0_l1 else zero
-        )
-        loss_ssim = (
-            masked_ssim_loss(pred, gt, mask, sample_weight=ssim_w) if use_ssim else zero
-        )
-
-        loss_strat = zero
-        loss_insul = zero
-        loss_grad = zero
-        loss_dist = zero
-        loss_spec = zero
-        if use_struct:
-            if cfg.strat_weight > 0:
-                loss_strat = stratum_corr_loss(pred, gt, mask, sample_weight=struct_w)
-            if cfg.insulation_weight > 0:
-                loss_insul = insulation_loss(
-                    pred,
-                    gt,
-                    mask,
-                    window=cfg.insulation_window,
-                    sample_weight=struct_w,
-                )
-            if cfg.grad_weight > 0:
-                loss_grad = gradient_loss(pred, gt, mask, sample_weight=struct_w)
-            if cfg.dist_weight > 0:
-                loss_dist = distance_weighted_loss(
-                    pred, gt, mask, sample_weight=struct_w
-                )
-            if cfg.spectral_weight > 0:
-                loss_spec = spectral_loss(pred, gt, mask, sample_weight=struct_w)
-
+        loss_fm = zero
         if use_adv:
-            fake_logits = unwrap_model(disc)(_disc_input(pred, mask, masked))
+            raw_d = unwrap_model(disc)
+            if cfg.fm_weight > 0:
+                fake_logits, fake_feats = raw_d(
+                    _disc_input(pred, mask, masked), return_feats=True
+                )
+                with torch.no_grad():
+                    _, real_feats = raw_d(
+                        _disc_input(gt, mask, masked), return_feats=True
+                    )
+                loss_fm = feature_matching_loss(
+                    fake_feats, real_feats, sample_weight=adv_w
+                )
+            else:
+                fake_logits = raw_d(_disc_input(pred, mask, masked))
             loss_adv_g = adv_loss.g_loss(fake_logits, sample_weight=adv_w)
         else:
             loss_adv_g = zero
 
+        adv_lam = pred.new_ones(())
+        if use_adv and cfg.adaptive_adv and has_adv:
+            adv_lam = _adaptive_adv_lambda(
+                loss_rec,
+                loss_adv_g,
+                unwrap_model(model).decoder.net[-1].weight,
+                cfg.adv_lambda_max,
+            )
         loss_g = (
-            cfg.charbonnier_weight * loss_base
-            + cfg.x0_l1_weight * loss_x0_l1
-            + cfg.ssim_weight * loss_ssim
-            + cfg.strat_weight * loss_strat
-            + cfg.insulation_weight * loss_insul
-            + cfg.grad_weight * loss_grad
-            + cfg.dist_weight * loss_dist
-            + cfg.spectral_weight * loss_spec
-            + cfg.adv_weight * loss_adv_g
+            loss_rec + cfg.adv_weight * adv_lam * loss_adv_g + cfg.fm_weight * loss_fm
         )
         loss_g.backward()
         if grad_clip > 0:
@@ -426,11 +823,16 @@ def train_one_epoch(
             optimizer_d.zero_grad(set_to_none=True)
             raw_d = unwrap_model(disc)
             real_in = _disc_input(gt, mask, masked)
+            fake_in = _disc_input(pred.detach(), mask, masked)
             do_r1 = cfg.d_r1_gamma > 0 and (global_step % max(1, cfg.d_r1_every) == 0)
             if do_r1:
                 real_in = real_in.detach().requires_grad_(True)
-            real_logits = raw_d(real_in)
-            fake_logits = raw_d(_disc_input(pred.detach(), mask, masked))
+                real_logits = raw_d(real_in)
+                fake_logits = raw_d(fake_in)
+            else:
+                real_logits, fake_logits = raw_d(
+                    torch.cat([real_in, fake_in], dim=0)
+                ).chunk(2, dim=0)
             loss_d = adv_loss.d_loss(real_logits, fake_logits, sample_weight=adv_w)
             if do_r1:
                 loss_d = loss_d + 0.5 * cfg.d_r1_gamma * r1_penalty(
@@ -443,7 +845,9 @@ def train_one_epoch(
         else:
             loss_d = zero
 
+        scheduler.step()
         global_step += 1
+        steps_done += 1
         batch_losses = {
             "mse": loss_mse,
             "base": loss_base,
@@ -454,23 +858,38 @@ def train_one_epoch(
             "grad": loss_grad,
             "dist": loss_dist,
             "spec": loss_spec,
+            "rec": loss_rec,
             "adv_g": loss_adv_g,
+            "adv_lam": adv_lam,
+            "fm": loss_fm,
             "adv_d": loss_d,
             "total": loss_g,
         }
         for key, value in batch_losses.items():
-            sums[key] += float(value.item())
+            sums[key] += value.detach().to(torch.float64)
         n_batches += 1
-        pbar.set_postfix(
-            mse=f"{float(loss_mse.item()):.4f}",
-            base=f"{float(loss_base.item()):.4f}",
-            ssim=f"{float(loss_ssim.item()):.4f}",
-            strat=f"{float(loss_strat.item()):.4f}",
-            adv_g=f"{float(loss_adv_g.item()):.4f}",
-        )
+        pbar.update(1)
+        if log_every > 0 and (
+            global_step % log_every == 0 or steps_done == int(num_steps)
+        ):
+            postfix = {
+                "step": f"{global_step}"
+                + (f"/{total_target}" if total_target else ""),
+                "loss": f"{float(loss_g.item()):.4f}",
+                "mse": f"{float(loss_mse.item()):.4f}",
+                "lr": f"{optimizer_g.param_groups[0]['lr']:.2e}",
+            }
+            if use_ssim:
+                postfix["ssim"] = f"{float(loss_ssim.item()):.4f}"
+            if use_struct and cfg.strat_weight > 0:
+                postfix["strat"] = f"{float(loss_strat.item()):.4f}"
+            if use_adv:
+                postfix["adv_g"] = f"{float(loss_adv_g.item()):.4f}"
+            pbar.set_postfix(postfix)
 
+    pbar.close()
     denom = max(1, n_batches)
-    metrics = {f"train_{k}": v / denom for k, v in sums.items()}
+    metrics = {f"train_{k}": float(v.item()) / denom for k, v in sums.items()}
     metrics["train_loss"] = metrics.pop("train_total")
     return metrics, global_step
 
@@ -507,7 +926,8 @@ def save_checkpoint(
             "struct_unlocked": bool(struct_unlocked),
             "global_step": int(global_step),
             "sel_history": list(sel_history or []),
-            "best_epoch": best_epoch,
+            "best_epoch": best_epoch,  # legacy alias (= best_step)
+            "best_step": best_epoch,
             "ema": ema.state_dict() if ema is not None else None,
             "model": unwrap_model(model).state_dict(),
             "disc": unwrap_model(disc).state_dict(),
@@ -566,6 +986,7 @@ def train(args: argparse.Namespace) -> None:
         device = torch.device(
             args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu"
         )
+    _enable_fast_cuda(device)
 
     if main:
         os.makedirs(args.output_dir, exist_ok=True)
@@ -599,26 +1020,44 @@ def train(args: argparse.Namespace) -> None:
     )
 
     val_fields = [
-        "epoch",
+        "step",
         "val_loss",
-        "psnr",
         "psnr_masked",
-        "ssim",
         "ssim_masked",
-        "fid",
         "fid_masked",
+        "hicrep_masked",
         "val_loss_infer",
     ]
-    loss_fields = ["epoch", "train_mse", "val_mse"]
+    loss_fields = ["step", "train_mse", "val_mse"]
 
+    run_t0 = time.perf_counter()
     if main:
+        cfg_part = f"config={args.config} | " if getattr(args, "config", None) else ""
         write_log(
-            f"device={device} distributed={distributed} world_size={world_size} blind_inpaint=True",
+            f"Run started | {cfg_part}"
+            f"device={_device_summary(device, distributed, world_size)} | "
+            f"output={args.output_dir}",
+            log_path,
+        )
+        subset_part = (
+            f" | subset={float(args.subset_fraction):g}"
+            if float(args.subset_fraction) < 1.0
+            else ""
+        )
+        test_sparse_part = (
+            f" | test_max_zero_frac={float(args.test_max_zero_frac):g}"
+            if float(args.test_max_zero_frac) < 1.0
+            else " | test_sparse=all"
+        )
+        write_log(
+            f"Data  | dir={args.img_dir} | img={args.image_size}px "
+            f"mask={args.mask_size} ({args.mask_placement}) | "
+            f"batch_size={args.batch_size} | workers={args.num_workers} | "
+            f"seed={args.seed}{subset_part}{test_sparse_part}",
             log_path,
         )
 
     loaders, samplers = build_dataloaders(
-        record_prefix=args.record_prefix,
         img_dir=args.img_dir,
         batch_size=args.batch_size,
         image_size=args.image_size,
@@ -627,25 +1066,23 @@ def train(args: argparse.Namespace) -> None:
         num_workers=args.num_workers,
         seed=args.seed,
         subset_fraction=float(args.subset_fraction),
+        test_max_zero_frac=float(args.test_max_zero_frac),
         distributed=distributed,
         rank=rank,
         world_size=world_size,
+        record_prefix=args.record_prefix,
+        train_records=args.train_records,
+        val_records=args.val_records,
+        test_records=args.test_records,
+        log_path=log_path if main else None,
     )
-    if main:
-        write_log(
-            f"splits train={len(loaders['train'].dataset)} "
-            f"val={len(loaders['val'].dataset)} "
-            f"test={len(loaders['test'].dataset)}",
-            log_path,
-        )
+    n_val = len(loaders["val"].dataset)
 
     viz_indices = select_fixed_indices(
-        n_dataset=len(loaders["val"].dataset),
+        n_dataset=n_val,
         n_samples=args.num_visualization_samples,
         seed=args.seed,
     )
-    if main:
-        write_log(f"fixed viz indices={viz_indices}", log_path)
 
     drop = float(args.dropout)
     model = DiffusionTransformer(
@@ -702,6 +1139,9 @@ def train(args: argparse.Namespace) -> None:
         struct_t_max_frac=float(args.struct_t_max_frac),
         adv_weight=float(args.adv_weight),
         adv_t_max_frac=float(args.adv_t_max_frac),
+        adaptive_adv=bool(args.adaptive_adv),
+        adv_lambda_max=float(args.adv_lambda_max),
+        fm_weight=float(args.fm_weight),
         min_snr_gamma=float(args.min_snr_gamma),
         high_t_bias=float(args.high_t_bias),
         zero_hole_prob=float(args.zero_hole_prob),
@@ -711,38 +1151,39 @@ def train(args: argparse.Namespace) -> None:
     amp_dtype = _amp_dtype(bool(args.use_amp), device)
 
     n_params = sum(p.numel() for p in model.parameters())
+    n_disc_params = sum(p.numel() for p in disc.parameters())
+    n_total_params = n_params + n_disc_params
+    n_trainable_params = sum(
+        p.numel() for p in model.parameters() if p.requires_grad
+    ) + sum(p.numel() for p in disc.parameters() if p.requires_grad)
     if main:
+        amp_label = (
+            str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
+        )
         write_log(
-            f"params={n_params / 1e6:.2f}M img_size={args.image_size} patch_size={args.patch_size} "
-            f"depth={args.depth} structure_depth={args.structure_depth} "
-            f"ffc_blocks={args.ffc_blocks} ffc_ratio_global={args.ffc_ratio_global} "
-            f"ffc_downsample={args.ffc_downsample} "
-            f"lg_blocks={args.lg_blocks} lg_window={args.lg_window} lg_pool={args.lg_pool} "
-            f"stem_ch={args.stem_channels} mid_ch={args.mid_channels} "
-            f"conv_head_blocks={args.conv_head_blocks} mask_placement={args.mask_placement} "
-            f"mask_attn_bias={args.mask_attn_bias} learn_sigma={int(args.learn_sigma)} "
-            f"prediction={prediction} infer_t={infer_t} "
-            f"amp={amp_dtype if amp_dtype is not None else 'fp32'} "
-            f"ema_decay={args.ema_decay} min_snr_gamma={args.min_snr_gamma} "
-            f"high_t_bias={args.high_t_bias} zero_hole_prob={args.zero_hole_prob} "
-            f"charbonnier_weight={args.charbonnier_weight} "
-            f"strat_weight={args.strat_weight} "
-            f"insulation_weight={args.insulation_weight} "
-            f"grad_weight={args.grad_weight} dist_weight={args.dist_weight} "
-            f"spectral_weight={args.spectral_weight} "
-            f"struct_t_max_frac={args.struct_t_max_frac} "
-            f"adv_weight={args.adv_weight} d_r1_gamma={args.d_r1_gamma} "
-            f"d_r1_every={args.d_r1_every} "
-            f"adv_mse_threshold={args.adv_mse_threshold} ssim_weight={args.ssim_weight} "
-            f"ssim_mse_threshold={args.ssim_mse_threshold} "
-            f"x0_l1_weight={args.x0_l1_weight} x0_l1_t_max_frac={args.x0_l1_t_max_frac} "
-            f"best_selection={best_selection} best_min_epoch={args.best_min_epoch} "
-            f"weighted_score=w_psnr*{args.best_psnr_weight}*(psnr/40)"
-            f"+w_ssim*{args.best_ssim_weight}*(ssim/1)"
-            f"-w_fid*{args.best_fid_weight}*(fid/350) "
-            f"dropout={drop} lr={args.lr} weight_decay={args.weight_decay}",
+            f"Model | params={n_total_params / 1e6:.2f}M "
+            f"(trainable={n_trainable_params / 1e6:.2f}M, "
+            f"DiT={n_params / 1e6:.1f}M, Disc={n_disc_params / 1e6:.2f}M) | "
+            f"{args.image_size}px patch={args.patch_size} depth={args.depth} "
+            f"hidden={args.hidden_size} heads={args.num_heads} | "
+            f"pred={prediction} T={args.num_timesteps} | amp={amp_label}",
             log_path,
         )
+        sel_detail = (
+            f"balanced (min_step={args.best_min_step})"
+            if best_selection == "balanced"
+            else f"weighted (min_step={args.best_min_step})"
+        )
+        write_log(
+            f"Optim | max_steps={args.max_steps} eval_every={args.eval_every} "
+            f"save_every={args.save_every} log_every={args.log_every} | "
+            f"lr={args.lr:g}->{args.min_lr:g} d_lr={float(args.d_lr):g} "
+            f"wd={args.weight_decay:g} warmup_steps={args.warmup_steps} "
+            f"grad_clip={args.grad_clip:g} | ema={float(args.ema_decay):g} | "
+            f"selection={sel_detail}",
+            log_path,
+        )
+        write_log(f"Loss  | {_format_loss_summary(args)}", log_path)
 
     if distributed:
         model = DDP(
@@ -778,28 +1219,40 @@ def train(args: argparse.Namespace) -> None:
     )
     scheduler = build_warmup_cosine_scheduler(
         optimizer_g,
-        warmup_epochs=args.warmup_epochs,
-        total_epochs=args.epochs,
+        warmup_steps=int(args.warmup_steps),
+        total_steps=int(args.max_steps),
         min_lr=args.min_lr,
         base_lr=args.lr,
     )
 
-    start_epoch = 1
     best_score = float("-inf")
-    epochs_no_improve = 0
+    evals_no_improve = 0
     ssim_unlocked = False
     adv_unlocked = False
     struct_unlocked = False
     global_step = 0
     sel_history: List[Dict[str, float]] = []
-    best_epoch: Optional[int] = None
-    hist_epochs: list[int] = []
-    hist_train: list[float] = []
-    hist_val: list[float] = []
+    best_step: Optional[int] = None
+    error_specs = _enabled_error_specs(loss_cfg)
+    error_titles = dict(error_specs)
+    hist_steps: list[int] = []
+    hist_errors: Dict[str, Tuple[List[float], List[float]]] = {
+        k: ([], []) for k, _ in error_specs
+    }
+    max_steps = int(args.max_steps)
+    eval_every = max(1, int(args.eval_every))
+    save_every = max(1, int(args.save_every))
+    log_every = max(1, int(args.log_every))
 
     if args.resume and os.path.isfile(args.resume):
         ckpt = torch.load(args.resume, map_location=device)
-        unwrap_model(model).load_state_dict(ckpt["model"])
+        # Drop absolute sincos tables removed by 2D RoPE (pre-RoPE cwm5 ckpts).
+        model_state = {
+            k: v
+            for k, v in ckpt["model"].items()
+            if k not in ("pos_embed", "structure_pos_embed")
+        }
+        unwrap_model(model).load_state_dict(model_state, strict=False)
         if "disc" in ckpt:
             unwrap_model(disc).load_state_dict(ckpt["disc"])
         opt_g = ckpt.get("optimizer_g", ckpt.get("optimizer"))
@@ -809,7 +1262,6 @@ def train(args: argparse.Namespace) -> None:
             optimizer_d.load_state_dict(ckpt["optimizer_d"])
         if ckpt.get("scheduler") is not None:
             scheduler.load_state_dict(ckpt["scheduler"])
-        start_epoch = int(ckpt.get("epoch", 0)) + 1
         if "best_score" in ckpt:
             best_score = float(ckpt["best_score"])
         elif "best_val" in ckpt:
@@ -820,55 +1272,80 @@ def train(args: argparse.Namespace) -> None:
         struct_unlocked = bool(ckpt.get("struct_unlocked", ssim_unlocked))
         global_step = int(ckpt.get("global_step", 0))
         sel_history = list(ckpt.get("sel_history") or [])
-        best_epoch = ckpt.get("best_epoch")
+        # Normalize legacy epoch-keyed history into step keys.
+        for row in sel_history:
+            if "step" not in row and "epoch" in row:
+                row["step"] = int(row["epoch"])
+        best_step = ckpt.get("best_step", ckpt.get("best_epoch"))
         if ema is not None and ckpt.get("ema") is not None:
-            ema.load_state_dict(ckpt["ema"])
+            ema_state = {
+                k: v
+                for k, v in ckpt["ema"].items()
+                if k not in ("pos_embed", "structure_pos_embed")
+            }
+            ema.module.load_state_dict(ema_state, strict=False)
         if main:
+            best_part = (
+                f"best_score={best_score:.4f} (step {best_step})"
+                if best_step is not None and math.isfinite(best_score)
+                else "best_score=none"
+            )
             write_log(
-                f"resumed from {args.resume} epoch={start_epoch - 1} "
-                f"best_score={best_score:.6f} best_epoch={best_epoch} "
-                f"sel_history={len(sel_history)} ssim_unlocked={ssim_unlocked} "
-                f"adv_unlocked={adv_unlocked} struct_unlocked={struct_unlocked} "
-                f"global_step={global_step}",
+                f"Resumed at step={global_step:,}/{max_steps:,} | "
+                f"{best_part} | ckpt={args.resume}",
                 log_path,
             )
 
-    if main:
-        if not ssim_unlocked:
-            write_log(
-                f"ssim + hi-c structure losses locked "
-                f"(unlock when train_mse <= {args.ssim_mse_threshold})",
-                log_path,
-            )
-        if not adv_unlocked:
-            write_log(
-                f"adv locked (unlock when train_mse <= {args.adv_mse_threshold})",
-                log_path,
-            )
+    if device.type == "cuda":
+        compiled = _compile_dit_stages(unwrap_model(model))
+        if main and compiled:
+            write_log("Enabled torch.compile on DiT stages", log_path)
 
-    for epoch in range(start_epoch, args.epochs + 1):
+    train_t0 = time.perf_counter()
+    # Resume mid-epoch sampler state approximately from completed steps.
+    resume_epoch = global_step // max(1, len(loaders["train"]))
+    batch_iter = _infinite_batches(
+        loaders["train"], samplers["train"], start_epoch=resume_epoch
+    )
+
+    while global_step < max_steps:
+        chunk_t0 = time.perf_counter()
+        chunk_used_ssim = ssim_unlocked
+        chunk_used_struct = struct_unlocked
+        chunk_used_adv = adv_unlocked
+        steps_this = min(eval_every, max_steps - global_step)
         if main:
-            write_log(f"{epoch}/{args.epochs}", log_path)
-        metrics, global_step = train_one_epoch(
+            stages = _active_stages(
+                loss_cfg, chunk_used_ssim, chunk_used_struct, chunk_used_adv
+            )
+            write_log(
+                f"Train steps {global_step + 1}-{global_step + steps_this}/"
+                f"{max_steps} | lr={optimizer_g.param_groups[0]['lr']:.2e} | "
+                f"active={stages}",
+                log_path,
+            )
+        metrics, global_step = train_steps(
             model=model,
             disc=disc,
-            loader=loaders["train"],
+            batch_iter=batch_iter,
             schedule=schedule,
             optimizer_g=optimizer_g,
             optimizer_d=optimizer_d,
+            scheduler=scheduler,
             adv_loss=adv_loss,
             device=device,
-            epoch=epoch,
             grad_clip=args.grad_clip,
             loss_cfg=loss_cfg,
-            use_adv=adv_unlocked,
-            use_ssim=ssim_unlocked,
-            use_struct=struct_unlocked,
-            sampler=samplers["train"],
+            num_steps=steps_this,
+            global_step=global_step,
+            use_adv=chunk_used_adv,
+            use_ssim=chunk_used_ssim,
+            use_struct=chunk_used_struct,
             prediction=prediction,
             ema=ema,
             amp_dtype=amp_dtype,
-            global_step=global_step,
+            log_every=log_every,
+            max_steps=max_steps,
         )
 
         mean_train_mse = float(metrics["train_mse"])
@@ -876,17 +1353,19 @@ def train(args: argparse.Namespace) -> None:
             ssim_unlocked = True
             struct_unlocked = True
             if main:
+                thr = float(args.ssim_mse_threshold)
                 write_log(
-                    f"ssim + hi-c structure losses unlocked "
-                    f"(train_mse={mean_train_mse:.6f} <= {args.ssim_mse_threshold})",
+                    f"  Stage unlocked: SSIM & structure losses "
+                    f"(train_mse={mean_train_mse:.4f} <= {thr:g})",
                     log_path,
                 )
         if not adv_unlocked and mean_train_mse <= float(args.adv_mse_threshold):
             adv_unlocked = True
             if main:
+                thr = float(args.adv_mse_threshold)
                 write_log(
-                    f"adv unlocked (train_mse={mean_train_mse:.6f} <= "
-                    f"{args.adv_mse_threshold})",
+                    f"  Stage unlocked: adversarial loss "
+                    f"(train_mse={mean_train_mse:.4f} <= {thr:g})",
                     log_path,
                 )
 
@@ -915,6 +1394,9 @@ def train(args: argparse.Namespace) -> None:
                 image_metrics=image_metrics,
                 prediction=prediction,
                 infer_t=infer_t,
+                loss_cfg=loss_cfg,
+                use_ssim=chunk_used_ssim,
+                use_struct=chunk_used_struct,
             )
             val_loss = float(val_metrics["val_loss"])
             metrics.update(val_metrics)
@@ -936,14 +1418,12 @@ def train(args: argparse.Namespace) -> None:
             append_csv_row(
                 val_csv,
                 {
-                    "epoch": epoch,
+                    "step": global_step,
                     "val_loss": f"{val_loss:.4f}",
-                    "psnr": _fmt4("psnr", val_metrics),
                     "psnr_masked": _fmt4("psnr_masked", val_metrics),
-                    "ssim": _fmt4("ssim", val_metrics),
                     "ssim_masked": _fmt4("ssim_masked", val_metrics),
-                    "fid": _fmt4("fid", val_metrics),
                     "fid_masked": _fmt4("fid_masked", val_metrics),
+                    "hicrep_masked": _fmt4("hicrep_masked", val_metrics),
                     "val_loss_infer": _fmt4("val_loss_infer", val_metrics),
                 },
                 val_fields,
@@ -951,43 +1431,57 @@ def train(args: argparse.Namespace) -> None:
             append_csv_row(
                 loss_csv,
                 {
-                    "epoch": epoch,
+                    "step": global_step,
                     "train_mse": f"{float(metrics['train_mse']):.4f}",
                     "val_mse": f"{val_loss:.4f}",
                 },
                 loss_fields,
             )
-            hist_epochs.append(epoch)
-            hist_train.append(float(metrics["train_mse"]))
-            hist_val.append(val_loss)
-            plot_train_val_loss(hist_epochs, hist_train, hist_val, loss_plot)
+            hist_steps.append(global_step)
+            for key, _ in error_specs:
+                tr_list, va_list = hist_errors[key]
+                inactive = (key == "ssim" and not chunk_used_ssim) or (
+                    key in ("strat", "insul", "grad", "dist", "spec")
+                    and not chunk_used_struct
+                )
+                if inactive:
+                    tr_list.append(float("nan"))
+                    va_list.append(float("nan"))
+                else:
+                    tr_list.append(float(metrics.get(f"train_{key}", float("nan"))))
+                    va_list.append(float(val_metrics.get(f"val_{key}", float("nan"))))
+            plot_train_val_errors(
+                hist_steps,
+                hist_errors,
+                loss_plot,
+                titles=error_titles,
+                separate_dir=os.path.join(
+                    os.path.dirname(loss_plot) or ".", "loss_plots"
+                ),
+            )
 
+            chunk_elapsed = time.perf_counter() - chunk_t0
+            dur = _format_duration(chunk_elapsed)
             write_log(
-                f"epoch={epoch} train_loss={metrics['train_loss']:.6f} "
-                f"train_mse={metrics['train_mse']:.6f} "
-                f"train_base={metrics.get('train_base', 0.0):.6f} "
-                f"train_x0_l1={metrics.get('train_x0_l1', 0.0):.6f} "
-                f"train_ssim={metrics.get('train_ssim', 0.0):.6f} "
-                f"train_strat={metrics.get('train_strat', 0.0):.6f} "
-                f"train_insul={metrics.get('train_insul', 0.0):.6f} "
-                f"train_grad={metrics.get('train_grad', 0.0):.6f} "
-                f"train_dist={metrics.get('train_dist', 0.0):.6f} "
-                f"train_spec={metrics.get('train_spec', 0.0):.6f} "
-                f"train_adv_g={metrics.get('train_adv_g', 0.0):.6f} "
-                f"train_adv_d={metrics.get('train_adv_d', 0.0):.6f} "
-                f"ssim_unlocked={int(ssim_unlocked)} "
-                f"struct_unlocked={int(struct_unlocked)} "
-                f"adv_unlocked={int(adv_unlocked)} "
-                f"val_loss={val_loss:.6f} "
-                f"val_loss_infer={val_metrics.get('val_loss_infer', float('nan')):.6f} "
-                f"psnr={val_metrics.get('psnr', float('nan')):.4f} "
-                f"psnr_masked={val_metrics.get('psnr_masked', float('nan')):.4f} "
-                f"ssim={val_metrics.get('ssim', float('nan')):.4f} "
-                f"ssim_masked={val_metrics.get('ssim_masked', float('nan')):.4f} "
-                f"fid={val_metrics.get('fid', float('nan')):.4f} "
-                f"fid_masked={val_metrics.get('fid_masked', float('nan')):.4f} "
-                f"sel_score={sel_score:.4f} "
-                f"lr={lr:.6e}",
+                f"Eval at step {global_step}/{max_steps} finished in {dur} | "
+                f"lr={lr:.2e}",
+                log_path,
+            )
+            train_msg = _format_train_metrics(
+                metrics,
+                loss_cfg=loss_cfg,
+                used_ssim=chunk_used_ssim,
+                used_struct=chunk_used_struct,
+                used_adv=chunk_used_adv,
+            )
+            write_log(f"  Train | {train_msg}", log_path)
+            write_log(
+                f"  Val   | mse={val_loss:.4f} | "
+                f"PSNR={val_metrics.get('psnr_masked', float('nan')):.2f} | "
+                f"SSIM={val_metrics.get('ssim_masked', float('nan')):.3f} | "
+                f"FID={val_metrics.get('fid_masked', float('nan')):.1f} | "
+                f"HiCRep={val_metrics.get('hicrep_masked', float('nan')):.3f} | "
+                f"score={sel_score:.3f}",
                 log_path,
             )
 
@@ -995,29 +1489,38 @@ def train(args: argparse.Namespace) -> None:
             if best_selection == "balanced":
                 sel_history.append(
                     {
-                        "epoch": int(epoch),
+                        "step": int(global_step),
+                        "epoch": int(global_step),  # legacy alias for older tools
                         "psnr": float(val_metrics.get("psnr_masked", float("nan"))),
                         "ssim": float(val_metrics.get("ssim_masked", float("nan"))),
                         "fid": float(val_metrics.get("fid_masked", float("nan"))),
                     }
                 )
                 new_best, best_norm, front = balanced_pick(
-                    sel_history, min_epoch=int(args.best_min_epoch)
+                    sel_history, min_step=int(args.best_min_step)
                 )
                 os.makedirs(pareto_dir, exist_ok=True)
 
-                def _pareto_file(e: int) -> str:
-                    return os.path.join(pareto_dir, f"epoch_{e:04d}.pt")
+                def _pareto_file(step: int) -> str:
+                    return os.path.join(pareto_dir, f"step_{step:07d}.pt")
 
-                if epoch in front:
+                if global_step in front:
                     save_best_weights(
-                        _pareto_file(epoch), eval_model, epoch, sel_score, val_metrics
+                        _pareto_file(global_step),
+                        eval_model,
+                        global_step,
+                        sel_score,
+                        val_metrics,
                     )
                 for fname in os.listdir(pareto_dir):
-                    if not (fname.startswith("epoch_") and fname.endswith(".pt")):
+                    if not (
+                        (fname.startswith("step_") or fname.startswith("epoch_"))
+                        and fname.endswith(".pt")
+                    ):
                         continue
                     try:
-                        e = int(fname[len("epoch_") : -len(".pt")])
+                        stem = fname[len("step_") : -len(".pt")] if fname.startswith("step_") else fname[len("epoch_") : -len(".pt")]
+                        e = int(stem)
                     except ValueError:
                         continue
                     if e not in front:
@@ -1025,34 +1528,40 @@ def train(args: argparse.Namespace) -> None:
 
                 improved = (
                     new_best is not None
-                    and new_best != best_epoch
+                    and new_best != best_step
                     and os.path.isfile(_pareto_file(new_best))
                 )
                 if improved:
-                    best_epoch = new_best
+                    best_step = new_best
                     best_score = min(best_norm.values())
-                    shutil.copyfile(_pareto_file(best_epoch), best_path)
-                    viz_current = best_epoch == epoch
+                    shutil.copyfile(_pareto_file(best_step), best_path)
+                    viz_current = best_step == global_step
                 elif best_norm:
                     best_score = min(best_norm.values())
-                norm_str = ",".join(f"{k}={v:.3f}" for k, v in best_norm.items())
-                write_log(
-                    f"pareto={front} best_epoch={best_epoch} norm({norm_str})",
-                    log_path,
-                )
+                if front and best_norm:
+                    norm_str = ", ".join(f"{k}={v:.3f}" for k, v in best_norm.items())
+                    write_log(
+                        f"  Pareto | front={front} | best_step={best_step} "
+                        f"({norm_str})",
+                        log_path,
+                    )
             else:
                 improved = sel_score > best_score
                 if improved:
                     best_score = sel_score
-                    best_epoch = epoch
-                    save_best_weights(best_path, eval_model, epoch, best_score, val_metrics)
+                    best_step = global_step
+                    save_best_weights(
+                        best_path, eval_model, global_step, best_score, val_metrics
+                    )
                     viz_current = True
 
             if improved:
-                epochs_no_improve = 0
+                evals_no_improve = 0
                 viz_msg = ""
                 if viz_current:
-                    viz_path = os.path.join(viz_dir, f"best_epoch_{epoch:04d}.png")
+                    viz_path = os.path.join(
+                        viz_dir, f"best_step_{global_step:07d}.png"
+                    )
                     visualize_gt_masked_pred(
                         model=unwrap_model(eval_model),
                         dataset=loaders["val"].dataset,
@@ -1060,13 +1569,18 @@ def train(args: argparse.Namespace) -> None:
                         schedule=schedule,
                         device=device,
                         out_path=viz_path,
-                        epoch=epoch,
+                        epoch=global_step,
                         prediction=prediction,
                         infer_t=infer_t,
                     )
-                    viz_msg = f"; viz -> {viz_path}"
+                    viz_msg = f" | viz={viz_path}"
                 best_row = next(
-                    (h for h in sel_history if int(h["epoch"]) == best_epoch), None
+                    (
+                        h
+                        for h in sel_history
+                        if int(h.get("step", h.get("epoch", -1))) == best_step
+                    ),
+                    None,
                 )
                 if best_row is None:
                     best_row = {
@@ -1075,17 +1589,22 @@ def train(args: argparse.Namespace) -> None:
                         "fid": val_metrics.get("fid_masked", float("nan")),
                     }
                 write_log(
-                    f"new best epoch={best_epoch} score={best_score:.6f} "
-                    f"(psnr_m={float(best_row['psnr']):.4f} "
-                    f"ssim_m={float(best_row['ssim']):.4f} "
-                    f"fid_m={float(best_row['fid']):.4f}) "
-                    f"-> {best_path}{viz_msg}",
+                    f"  New best | step={best_step} | score={best_score:.4f} "
+                    f"(PSNR={float(best_row['psnr']):.2f}, "
+                    f"SSIM={float(best_row['ssim']):.3f}, "
+                    f"FID={float(best_row['fid']):.1f})"
+                    f"{viz_msg}",
                     log_path,
                 )
             else:
-                epochs_no_improve += 1
+                evals_no_improve += 1
 
-            if epoch % args.save_every == 0 or improved or epoch == args.epochs:
+            do_save = (
+                global_step % save_every == 0
+                or improved
+                or global_step >= max_steps
+            )
+            if do_save:
                 save_checkpoint(
                     ckpt_path,
                     model,
@@ -1093,7 +1612,7 @@ def train(args: argparse.Namespace) -> None:
                     optimizer_g,
                     optimizer_d,
                     scheduler,
-                    epoch,
+                    global_step,
                     best_score,
                     metrics,
                     adv_unlocked=adv_unlocked,
@@ -1102,21 +1621,21 @@ def train(args: argparse.Namespace) -> None:
                     ema=ema,
                     global_step=global_step,
                     sel_history=sel_history,
-                    best_epoch=best_epoch,
+                    best_epoch=best_step,
                 )
-                write_log(f"checkpoint saved -> {ckpt_path}", log_path)
+                write_log(f"  Saved checkpoint -> {ckpt_path}", log_path)
 
-            stop = args.patience > 0 and epochs_no_improve >= args.patience
+            stop = args.patience > 0 and evals_no_improve >= args.patience
             if stop:
                 write_log(
-                    f"early stop at epoch={epoch} (patience={args.patience})",
+                    f"Early stopping at step {global_step} "
+                    f"(no improvement for {args.patience} evals)",
                     log_path,
                 )
         else:
             stop = False
             improved = False
 
-        scheduler.step()
         barrier()
 
         # broadcast early-stop decision
@@ -1139,36 +1658,42 @@ def train(args: argparse.Namespace) -> None:
             prediction=prediction,
             infer_t=infer_t,
         )
+        train_elapsed = time.perf_counter() - train_t0
+        run_elapsed = time.perf_counter() - run_t0
+        best_str = (
+            f"best_step={best_step} (score={best_score:.4f})"
+            if best_step is not None and math.isfinite(best_score)
+            else "best_step=none"
+        )
         write_log(
-            f"test_loss={test_metrics['val_loss']:.6f} "
-            f"test_psnr={test_metrics.get('psnr', float('nan')):.4f} "
-            f"test_psnr_masked={test_metrics.get('psnr_masked', float('nan')):.4f} "
-            f"test_ssim={test_metrics.get('ssim', float('nan')):.4f} "
-            f"test_ssim_masked={test_metrics.get('ssim_masked', float('nan')):.4f} "
-            f"test_fid={test_metrics.get('fid', float('nan')):.4f} "
-            f"test_fid_masked={test_metrics.get('fid_masked', float('nan')):.4f} "
-            f"best_score={best_score:.6f}",
+            f"Test  | mse={test_metrics['val_loss']:.4f} | "
+            f"PSNR={test_metrics.get('psnr_masked', float('nan')):.2f} | "
+            f"SSIM={test_metrics.get('ssim_masked', float('nan')):.3f} | "
+            f"FID={test_metrics.get('fid_masked', float('nan')):.1f} | "
+            f"HiCRep={test_metrics.get('hicrep_masked', float('nan')):.3f} | "
+            f"{best_str}",
+            log_path,
+        )
+        write_log(
+            f"Run finished | train_time={_format_duration(train_elapsed)} | "
+            f"total_time={_format_duration(run_elapsed)} | log={log_path}",
             log_path,
         )
         append_csv_row(
             os.path.join(args.output_dir, "test_metrics.csv"),
             {
-                "psnr": f"{test_metrics.get('psnr', float('nan')):.4f}",
                 "psnr_masked": f"{test_metrics.get('psnr_masked', float('nan')):.4f}",
-                "ssim": f"{test_metrics.get('ssim', float('nan')):.4f}",
                 "ssim_masked": f"{test_metrics.get('ssim_masked', float('nan')):.4f}",
-                "fid": f"{test_metrics.get('fid', float('nan')):.4f}",
                 "fid_masked": f"{test_metrics.get('fid_masked', float('nan')):.4f}",
+                "hicrep_masked": f"{test_metrics.get('hicrep_masked', float('nan')):.4f}",
                 "test_loss": f"{test_metrics['val_loss']:.4f}",
                 "best_score": f"{best_score:.4f}",
             },
             [
-                "psnr",
                 "psnr_masked",
-                "ssim",
                 "ssim_masked",
-                "fid",
                 "fid_masked",
+                "hicrep_masked",
                 "test_loss",
                 "best_score",
             ],
@@ -1185,27 +1710,59 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
     p = argparse.ArgumentParser(description="Train Diffusion Vision Transformer (Hi-C)")
     p.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
-    p.add_argument("--record-prefix", type=str, default=d["record_prefix"])
+    p.add_argument(
+        "--record-prefix",
+        type=str,
+        default=d["record_prefix"],
+        help="Fallback prefix → {prefix}.train/.val/.test when split paths unset.",
+    )
+    p.add_argument(
+        "--train-records",
+        type=str,
+        default=d["train_records"],
+        help="Exclusive train record file (.train). Overrides --record-prefix.",
+    )
+    p.add_argument(
+        "--val-records",
+        type=str,
+        default=d["val_records"],
+        help="Exclusive val record file (.val). Overrides --record-prefix.",
+    )
+    p.add_argument(
+        "--test-records",
+        type=str,
+        default=d["test_records"],
+        help="Exclusive test record file (.test). Overrides --record-prefix.",
+    )
     p.add_argument("--img-dir", type=str, default=d["img_dir"])
     p.add_argument("--output-dir", type=str, default=d["output_dir"])
     p.add_argument("--checkpoint-dir", type=str, default=d["checkpoint_dir"])
     p.add_argument("--log-path", type=str, default=d["log_path"])
     p.add_argument("--device", type=str, default=d["device"])
-    p.add_argument("--distributed", action="store_true", help="Enable DDP (use torchrun)")
-    p.add_argument("--epochs", type=int, default=d["epochs"])
+    p.add_argument(
+        "--distributed", action="store_true", help="Enable DDP (use torchrun)"
+    )
+    p.add_argument("--max-steps", type=int, default=d["max_steps"])
+    p.add_argument("--eval-every", type=int, default=d["eval_every"])
+    p.add_argument("--log-every", type=int, default=d["log_every"])
     p.add_argument("--batch-size", type=int, default=d["batch_size"])
     p.add_argument("--lr", type=float, default=d["lr"])
     p.add_argument("--min-lr", type=float, default=d["min_lr"])
     p.add_argument("--weight-decay", type=float, default=d["weight_decay"])
-    p.add_argument("--warmup-epochs", type=int, default=d["warmup_epochs"])
+    p.add_argument("--warmup-steps", type=int, default=d["warmup_steps"])
     p.add_argument("--grad-clip", type=float, default=d["grad_clip"])
     p.add_argument(
         "--patience",
         type=int,
         default=d["patience"],
-        help="Early-stop patience; 0 disables early stopping.",
+        help="Early-stop after N evals without improvement; 0 disables.",
     )
-    p.add_argument("--save-every", type=int, default=d["save_every"])
+    p.add_argument(
+        "--save-every",
+        type=int,
+        default=d["save_every"],
+        help="Checkpoint every N steps (also saved on new best / final).",
+    )
     p.add_argument(
         "--ema-decay",
         type=float,
@@ -1321,6 +1878,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Apply adversarial loss only for samples with t < frac * num_timesteps.",
     )
     p.add_argument(
+        "--adaptive-adv",
+        action=argparse.BooleanOptionalAction,
+        default=d["adaptive_adv"],
+        help="Scale adv loss by ||grad rec|| / ||grad adv|| at the decoder's last layer.",
+    )
+    p.add_argument(
+        "--adv-lambda-max",
+        type=float,
+        default=d["adv_lambda_max"],
+        help="Upper clamp for the adaptive adversarial scale.",
+    )
+    p.add_argument(
+        "--fm-weight",
+        type=float,
+        default=d["fm_weight"],
+        help="Weight for discriminator feature-matching L1 on adv-gated samples; 0 disables.",
+    )
+    p.add_argument(
         "--d-lr",
         type=float,
         default=d["d_lr"],
@@ -1377,10 +1952,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "PSNR/SSIM/FID; weighted: legacy fixed-scale weighted sum.",
     )
     p.add_argument(
-        "--best-min-epoch",
+        "--best-min-step",
         type=int,
-        default=d["best_min_epoch"],
-        help="Epochs before this are ignored for best-model selection.",
+        default=d["best_min_step"],
+        help="Ignore early steps below this for best selection.",
     )
     p.add_argument(
         "--best-psnr-weight",
@@ -1427,6 +2002,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=float,
         default=d["subset_fraction"],
         help="Use this fraction of each split (0 < f <= 1).",
+    )
+    p.add_argument(
+        "--filter-test-sparse",
+        dest="test_max_zero_frac",
+        nargs="?",
+        type=float,
+        const=0.5,
+        default=0.5,
+        metavar="MAX_ZERO_FRAC",
+        help="Apply sparsity filtering to the test dataset (drop maps with zero "
+        "fraction > MAX_ZERO_FRAC; default 0.5).",
+    )
+    p.add_argument(
+        "--no-filter",
+        "--no-filter-test-sparse",
+        "--no-test-filter",
+        dest="test_max_zero_frac",
+        action="store_const",
+        const=1.0,
+        help="Disable sparsity filtering on the test dataset (keep all test samples).",
     )
     p.add_argument("--patch-size", type=int, default=d["patch_size"])
     p.add_argument("--hidden-size", type=int, default=d["hidden_size"])
