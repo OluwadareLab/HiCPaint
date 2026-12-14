@@ -26,11 +26,18 @@ from src.test_lib import _labels_from_path, group_indices_by_dataset_chromosome
 from src.train_lib import (
     _amp_dtype,
     _autocast,
-    _make_dataloader,
-    _prepare_batch,
     stratified_subset_indices,
 )
-from src.utils import DiffusionSchedule, append_csv_row, write_log
+from src.utils import (
+    DiffusionSchedule,
+    append_csv_row,
+    compile_dit_stages as _compile_dit_stages,
+    enable_fast_cuda as _enable_fast_cuda,
+    make_dataloader as _make_dataloader,
+    prepare_batch as _prepare_batch,
+    resolve_device as _resolve_device,
+    write_log,
+)
 
 RANKING_FIELDS = [
     "step",
@@ -127,13 +134,9 @@ def discover_candidates(checkpoint_dir: str) -> List[CandidateCkpt]:
     return sorted(by_key.values(), key=lambda c: (c.step < 0, c.step, c.path))
 
 
-def _load_model_weights(
-    args: argparse.Namespace,
-    ckpt_path: str,
-    device: torch.device,
-) -> DiffusionTransformer:
-    """Instantiate DiT from ``args`` and load EMA (or model) weights from ``ckpt_path``."""
-    payload = torch.load(ckpt_path, map_location=device)
+def _extract_ckpt_state(ckpt_path: str) -> Tuple[Dict[str, torch.Tensor], int]:
+    """Load EMA (or model) state dict on CPU and infer class-embedder row count."""
+    payload = torch.load(ckpt_path, map_location="cpu")
     if isinstance(payload, dict) and payload.get("ema_model") is not None:
         state = payload["ema_model"]
     elif isinstance(payload, dict) and "model" in payload:
@@ -142,6 +145,21 @@ def _load_model_weights(
         state = payload
     y_key = "y_embedder.embedding_table.weight"
     y_rows = int(state[y_key].shape[0]) if y_key in state else 1
+    filtered = {
+        k: v
+        for k, v in state.items()
+        if k not in ("pos_embed", "structure_pos_embed")
+    }
+    return filtered, y_rows
+
+
+def _build_eval_model(
+    args: argparse.Namespace,
+    y_rows: int,
+    device: torch.device,
+    use_compile: bool,
+) -> Tuple[DiffusionTransformer, bool]:
+    """Instantiate DiT on ``device`` and optionally compile heavy stages once."""
     model = DiffusionTransformer(
         img_size=args.image_size,
         patch_size=args.patch_size,
@@ -164,11 +182,21 @@ def _load_model_weights(
         lg_pool=args.lg_pool,
         conv_head_blocks=args.conv_head_blocks,
     ).to(device)
-    filtered = {
-        k: v
-        for k, v in state.items()
-        if k not in ("pos_embed", "structure_pos_embed")
-    }
+    model.eval()
+    compiled = False
+    if device.type == "cuda" and use_compile:
+        compiled = _compile_dit_stages(model)
+    return model, compiled
+
+
+def _load_model_weights(
+    args: argparse.Namespace,
+    ckpt_path: str,
+    device: torch.device,
+) -> DiffusionTransformer:
+    """Instantiate DiT from ``args`` and load EMA (or model) weights from ``ckpt_path``."""
+    filtered, y_rows = _extract_ckpt_state(ckpt_path)
+    model, _ = _build_eval_model(args, y_rows=y_rows, device=device, use_compile=False)
     model.load_state_dict(filtered, strict=False)
     model.eval()
     return model
@@ -213,6 +241,7 @@ def _evaluate_candidate(
     infer_t: int,
     amp_dtype: Optional[torch.dtype],
     seed: int,
+    proxy_mask_cpu: Optional[torch.Tensor] = None,
 ) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
     """Run one DDIM pass over 100% of ``val`` while splitting full / proxy / unseen meters."""
     full_meter.reset()
@@ -257,11 +286,14 @@ def _evaluate_candidate(
                 ).float()
 
         full_meter.update(pred, gt, mask)
-        in_proxy = torch.tensor(
-            [(offset + k) in proxy_set for k in range(b)],
-            device=device,
-            dtype=torch.bool,
-        )
+        if proxy_mask_cpu is not None:
+            in_proxy = proxy_mask_cpu[offset : offset + b].to(device, non_blocking=True)
+        else:
+            in_proxy = torch.tensor(
+                [(offset + k) in proxy_set for k in range(b)],
+                device=device,
+                dtype=torch.bool,
+            )
         if bool(in_proxy.any().item()):
             proxy_meter.update(pred[in_proxy], gt[in_proxy], mask[in_proxy])
             n_proxy_seen += int(in_proxy.sum().item())
@@ -292,6 +324,7 @@ def _evaluate_by_group(
 ) -> List[Tuple[str, str, int, Dict[str, float]]]:
     """Compute per-``(dataset, chromosome)`` 100%-val breakdown for the winning model."""
     by_group = group_indices_by_dataset_chromosome(val_paths)
+    val_keys = [_labels_from_path(p) for p in val_paths]
     group_meters = {key: ValImageMetrics().to(device) for key in by_group}
     for meter in group_meters.values():
         meter.reset()
@@ -332,7 +365,7 @@ def _evaluate_by_group(
                     generator=gen,
                 ).float()
 
-        keys = [_labels_from_path(val_paths[offset + k]) for k in range(b)]
+        keys = val_keys[offset : offset + b]
         for key in set(keys):
             sel = torch.tensor([k == key for k in keys], device=device, dtype=torch.bool)
             group_meters[key].update(pred[sel], gt[sel], mask[sel])
@@ -436,7 +469,42 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--mid-channels", type=int, default=d["mid_channels"])
     p.add_argument("--conv-head-blocks", type=int, default=d["conv_head_blocks"])
     p.add_argument("--mask-attn-bias", type=float, default=d["mask_attn_bias"])
+    p.add_argument(
+        "--max-zero-frac",
+        type=float,
+        default=0.5,
+        help="Drop val maps with zero fraction > MAX_ZERO_FRAC (default 0.5; >= 1.0 disables).",
+    )
+    p.add_argument(
+        "--filter-sparse",
+        "--filter-val-sparse",
+        dest="max_zero_frac",
+        action="store_const",
+        const=0.5,
+        help="Enable sparsity filtering (drop maps with zero fraction > 0.5).",
+    )
+    p.add_argument(
+        "--no-filter",
+        "--no-filter-sparse",
+        "--no-filter-val-sparse",
+        dest="max_zero_frac",
+        action="store_const",
+        const=1.0,
+        help="Disable sparsity filtering (keep all val samples).",
+    )
     p.add_argument("--learn-sigma", action=argparse.BooleanOptionalAction, default=d["learn_sigma"])
+    p.add_argument(
+        "--use-compile",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_compile"],
+        help="Enable torch.compile on DiT stages for faster CUDA evaluation.",
+    )
+    p.add_argument(
+        "--require-cuda",
+        action="store_true",
+        default=False,
+        help="Fail instead of falling back to CPU when CUDA is requested but unavailable.",
+    )
     p.add_argument(
         "--promote",
         action=argparse.BooleanOptionalAction,
@@ -451,9 +519,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parse_args(argv)
-    device = torch.device(
-        args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu"
-    )
+    device = _resolve_device(args.device, require_cuda=bool(args.require_cuda))
+    _enable_fast_cuda(device)
     amp_dtype = _amp_dtype(bool(args.use_amp), device)
     os.makedirs(args.output_dir, exist_ok=True)
     log_path = os.path.join(args.output_dir, "val_selection.log")
@@ -472,6 +539,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if bool(args.cache_features)
         else None
     )
+    max_zero_frac = float(args.max_zero_frac)
+    if not (0.0 <= max_zero_frac <= 1.0):
+        raise ValueError(f"max_zero_frac must be in [0, 1], got {max_zero_frac}")
+    sparse_desc = (
+        f"max_zero_frac={max_zero_frac:g}" if max_zero_frac < 1.0 else "sparse=all"
+    )
+
     val_ds = CustomDataset(record_file=args.val_records, img_dir=args.img_dir).get_dataset(
         mask_size=args.mask_size,
         mask_placement=args.mask_placement,
@@ -479,7 +553,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         seed=int(args.seed),
         deterministic_masks=True,
         subset_fraction=1.0,
-        max_zero_frac=1.0,
+        max_zero_frac=max_zero_frac,
         cache_dir=cache_dir,
         verbose=True,
     )
@@ -490,29 +564,53 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     proxy_set = _load_proxy_indices(
         args.output_dir, val_ds, n_proxy=int(args.val_sample_count), seed=int(args.seed)
     )
+    proxy_mask_cpu = torch.zeros(n_val, dtype=torch.bool)
+    if proxy_set:
+        valid_proxy = [i for i in proxy_set if 0 <= int(i) < n_val]
+        if valid_proxy:
+            proxy_mask_cpu[valid_proxy] = True
+
     loader = _make_dataloader(
         dataset=val_ds,
         batch_size=min(int(args.eval_batch_size), n_val),
         shuffle=False,
         num_workers=min(int(args.num_workers), 4),
         drop_last=False,
+        pin_memory=(device.type == "cuda"),
     )
     schedule = DiffusionSchedule(num_timesteps=int(args.num_timesteps)).to(device)
     full_meter = ValImageMetrics().to(device)
     proxy_meter = ValImageMetrics().to(device)
     unseen_meter = ValImageMetrics().to(device)
 
+    use_compile = bool(args.use_compile) and device.type == "cuda"
     write_log(
-        f"100% Val Selection | candidates={len(candidates)} | n_val={n_val} "
+        f"100% Val Selection | device={device} compile={use_compile} | "
+        f"candidates={len(candidates)} | n_val={n_val} "
         f"(proxy={len(proxy_set)}, unseen={n_val - len(proxy_set)}) | "
-        f"DDIM-{args.val_sample_steps}",
+        f"{sparse_desc} | DDIM-{args.val_sample_steps}",
         log_path,
     )
+
+    cached_model: Optional[DiffusionTransformer] = None
+    cached_y_rows: Optional[int] = None
+
+    def _get_model_for_ckpt(ckpt_path: str) -> DiffusionTransformer:
+        nonlocal cached_model, cached_y_rows
+        state, y_rows = _extract_ckpt_state(ckpt_path)
+        if cached_model is None or cached_y_rows != y_rows:
+            cached_model, _ = _build_eval_model(
+                args, y_rows=y_rows, device=device, use_compile=use_compile
+            )
+            cached_y_rows = y_rows
+        cached_model.load_state_dict(state, strict=False)
+        cached_model.eval()
+        return cached_model
 
     rows: List[Dict[str, object]] = []
     for cand in candidates:
         t0 = time.perf_counter()
-        model = _load_model_weights(args, cand.path, device)
+        model = _get_model_for_ckpt(cand.path)
         full_m, proxy_m, unseen_m = _evaluate_candidate(
             model=model,
             loader=loader,
@@ -527,9 +625,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             infer_t=int(args.infer_t),
             amp_dtype=amp_dtype,
             seed=int(args.seed),
+            proxy_mask_cpu=proxy_mask_cpu,
         )
         elapsed = time.perf_counter() - t0
-        del model
         full_score = masked_selection_score(
             full_m,
             w_psnr=float(args.best_psnr_weight),
@@ -581,7 +679,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         append_csv_row(ranking_csv, r, RANKING_FIELDS)
 
     winner = rows[win_idx]
-    win_model = _load_model_weights(args, str(winner["checkpoint"]), device)
+    win_model = _get_model_for_ckpt(str(winner["checkpoint"]))
     group_rows = _evaluate_by_group(
         model=win_model,
         loader=loader,

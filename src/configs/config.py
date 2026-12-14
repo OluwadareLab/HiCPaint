@@ -355,6 +355,8 @@ def config_to_test_defaults(cfg: Config) -> Dict[str, Any]:
         "infer_t": cfg.inference.t,
         "sample_steps": cfg.inference.sample_steps,
         "learn_sigma": cfg.model.learn_sigma,
+        "use_compile": cfg.training.use_compile,
+        "num_workers": cfg.data.num_workers,
         "save_npy": cfg.inference.save_npy,
         "viz_per_chromosome": cfg.inference.viz_per_chromosome,
         "viz_name": cfg.inference.viz_name,

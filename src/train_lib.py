@@ -55,9 +55,14 @@ from src.utils import (
     barrier,
     build_warmup_cosine_scheduler,
     cleanup_distributed,
+    compile_dit_stages,
+    enable_fast_cuda,
     init_distributed,
     is_main_process,
+    make_dataloader,
     plot_train_val_errors,
+    prepare_batch,
+    resolve_device,
     save_sample_comparison_grid,
     select_fixed_indices,
     unwrap_model,
@@ -93,28 +98,11 @@ def _resolve_split_records(
     return resolved
 
 
-def _make_dataloader(
-    dataset,
-    batch_size: int,
-    shuffle: bool,
-    num_workers: int,
-    drop_last: bool,
-    sampler: Optional[DistributedSampler] = None,
-) -> DataLoader:
-    """Create a DataLoader with pinned memory and persistent workers when enabled."""
-    loader_kwargs: Dict[str, Any] = {
-        "batch_size": int(batch_size),
-        "shuffle": bool(shuffle) and sampler is None and len(dataset) > 0,
-        "sampler": sampler,
-        "num_workers": int(num_workers),
-        "pin_memory": True,
-        "drop_last": bool(drop_last),
-    }
-    if int(num_workers) > 0:
-        loader_kwargs["persistent_workers"] = True
-        loader_kwargs["prefetch_factor"] = 4
-        loader_kwargs["worker_init_fn"] = dataloader_worker_init
-    return DataLoader(dataset, **loader_kwargs)
+_make_dataloader = make_dataloader
+_prepare_batch = prepare_batch
+_resolve_device = resolve_device
+_enable_fast_cuda = enable_fast_cuda
+_compile_dit_stages = compile_dit_stages
 
 
 def build_dataloaders(
@@ -210,22 +198,7 @@ def build_dataloaders(
     return loaders, samplers
 
 
-def _prepare_batch(
-    batch: Dict[str, torch.Tensor],
-    device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    gt = batch["gt"].to(device, non_blocking=True)
-    mask = batch["mask"].to(device, non_blocking=True)
-    masked = batch["masked"].to(device, non_blocking=True)
-    structure = torch.cat(
-        [
-            batch["edge"].to(device, non_blocking=True),
-            batch["line"].to(device, non_blocking=True),
-            batch["dot"].to(device, non_blocking=True),
-        ],
-        dim=1,
-    )
-    return gt, mask, masked, structure
+# _prepare_batch imported from src.utils.runtime above.
 
 
 def _model_input(
@@ -1240,16 +1213,6 @@ def _format_val_loss_metrics(
     )
 
 
-def _enable_fast_cuda(device: torch.device) -> None:
-    """Enable TF32 tensor-core math and cuDNN benchmark on CUDA without altering logic."""
-    if device.type != "cuda":
-        return
-    torch.set_float32_matmul_precision("high")
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
-
-
 def _make_adamw(
     params: List[Dict[str, Any]],
     lr: float,
@@ -1263,27 +1226,6 @@ def _make_adamw(
         except (TypeError, RuntimeError):
             pass
     return torch.optim.AdamW(params, **kwargs)
-
-
-def _compile_dit_stages(raw_model: nn.Module) -> bool:
-    """Compile heavy DiT/FFC/conv_head submodules in-place.
-
-    Leaving ``decoder`` and ``hole_refine`` uncompiled keeps ``_adaptive_adv_lambda``
-    differentiating only through the output head instead of the whole trunk, and
-    in-place ``.compile()`` preserves ``state_dict()`` key names for EMA/checkpoints.
-    """
-    if not hasattr(torch, "compile"):
-        return False
-    for attr in ("ffc_encoder", "structure_ffc_encoder", "final_layer", "conv_head"):
-        sub = getattr(raw_model, attr, None)
-        if sub is not None:
-            sub.compile()
-    for list_attr in ("structure_blocks", "blocks", "cross_blocks", "lg_stage"):
-        lst = getattr(raw_model, list_attr, None)
-        if lst is not None:
-            for blk in lst:
-                blk.compile()
-    return True
 
 
 def _adaptive_adv_lambda(

@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from torch.utils.data import Subset
 from tqdm import tqdm
 
 from src.configs import DEFAULT_CONFIG_PATH, config_to_test_defaults, load_config
@@ -19,6 +20,11 @@ from src.model import DiffusionTransformer
 from src.utils import (
     DiffusionSchedule,
     append_csv_row,
+    compile_dit_stages as _compile_dit_stages,
+    enable_fast_cuda as _enable_fast_cuda,
+    make_dataloader as _make_dataloader,
+    prepare_batch as _prepare_batch,
+    resolve_device as _resolve_device,
     select_fixed_indices,
     write_log,
 )
@@ -138,6 +144,21 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--device", type=str, default=d["device"])
     p.add_argument("--split", type=str, default=d["split"], choices=("train", "val", "test"))
     p.add_argument("--batch-size", type=int, default=d["batch_size"])
+    p.add_argument("--num-workers", type=int, default=d["num_workers"])
+    p.add_argument("--cache-features", action=argparse.BooleanOptionalAction, default=d["cache_features"])
+    p.add_argument("--cache-dir", type=str, default=d["cache_dir"])
+    p.add_argument(
+        "--use-compile",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_compile"],
+        help="Enable torch.compile on DiT stages for faster CUDA inference.",
+    )
+    p.add_argument(
+        "--require-cuda",
+        action="store_true",
+        default=False,
+        help="Fail instead of falling back to CPU when CUDA is requested but unavailable.",
+    )
     p.add_argument(
         "--num-samples",
         type=int,
@@ -155,6 +176,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=float,
         default=0.5,
         help="Drop maps with zero fraction > MAX_ZERO_FRAC (default 0.5; >= 1.0 disables).",
+    )
+    p.add_argument(
+        "--filter-sparse",
+        "--filter-test-sparse",
+        dest="max_zero_frac",
+        action="store_const",
+        const=0.5,
+        help="Enable sparsity filtering (drop maps with zero fraction > 0.5).",
     )
     p.add_argument(
         "--no-filter",
@@ -227,8 +256,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 def load_model(args: argparse.Namespace, device: torch.device) -> DiffusionTransformer:
-    ckpt = torch.load(args.checkpoint, map_location=device)
-    state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    ckpt = torch.load(args.checkpoint, map_location="cpu")
+    if isinstance(ckpt, dict) and ckpt.get("ema_model") is not None:
+        state = ckpt["ema_model"]
+    elif isinstance(ckpt, dict) and "model" in ckpt:
+        state = ckpt["model"]
+    else:
+        state = ckpt
     # LabelEmbedder is num_classes + 1 when trained with class_dropout_prob > 0.
     num_classes = 1
     y_key = "y_embedder.embedding_table.weight"
@@ -263,6 +297,8 @@ def load_model(args: argparse.Namespace, device: torch.device) -> DiffusionTrans
     }
     model.load_state_dict(state, strict=False)
     model.eval()
+    if device.type == "cuda" and bool(getattr(args, "use_compile", False)):
+        _compile_dit_stages(model)
     return model
 
 
@@ -321,9 +357,8 @@ def _save_sample_viz(
 
 @torch.inference_mode()
 def run_inference(args: argparse.Namespace) -> None:
-    device = torch.device(
-        args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu"
-    )
+    device = _resolve_device(args.device, require_cuda=bool(args.require_cuda))
+    _enable_fast_cuda(device)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     ac = (
         torch.amp.autocast("cuda", dtype=torch.bfloat16)
@@ -355,6 +390,12 @@ def run_inference(args: argparse.Namespace) -> None:
         log_path,
     )
 
+    cache_dir = (
+        str(args.cache_dir or "").strip()
+        or (os.path.join(args.img_dir, ".hicpaint_cache") if args.img_dir else None)
+        if bool(args.cache_features)
+        else None
+    )
     ds = CustomDataset(
         record_file=args.record_file,
         img_dir=args.img_dir,
@@ -366,6 +407,7 @@ def run_inference(args: argparse.Namespace) -> None:
         deterministic_masks=True,
         subset_fraction=float(args.subset_fraction),
         max_zero_frac=max_zero_frac,
+        cache_dir=cache_dir,
     )
     n_all = len(ds)
     if n_all <= 0:
@@ -425,23 +467,25 @@ def run_inference(args: argparse.Namespace) -> None:
             dataset_metrics[dataset] = ValImageMetrics().to(device)
             dataset_metrics[dataset].reset()
     viz_cache: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    path_labels = [_labels_from_path(p) for p in ds.image_paths]
+    batch_size = min(max(1, int(args.batch_size)), n)
+    loader = _make_dataloader(
+        dataset=Subset(ds, indices),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=min(int(args.num_workers), 4),
+        drop_last=False,
+        pin_memory=(device.type == "cuda"),
+    )
 
-    for idx in tqdm(indices, desc=f"infer[{args.split}]"):
-        idx = int(idx)
-        sample = ds[idx]
-        mask = sample["mask"].unsqueeze(0).to(device)
-        masked = sample["masked"].unsqueeze(0).to(device)
-        gt = sample["gt"].unsqueeze(0).to(device)
-        structure = torch.cat(
-            [
-                sample["edge"].unsqueeze(0).to(device),
-                sample["line"].unsqueeze(0).to(device),
-                sample["dot"].unsqueeze(0).to(device),
-            ],
-            dim=1,
-        )
-        dataset, chrom = _labels_from_path(ds.image_paths[idx])
-        key = (dataset, chrom)
+    offset = 0
+    for batch in tqdm(loader, desc=f"infer[{args.split}]"):
+        gt, mask, masked, structure = _prepare_batch(batch, device)
+        gt = gt.float()
+        mask = mask.float()
+        masked = masked.float()
+        b = gt.shape[0]
+        y = torch.zeros(b, dtype=torch.long, device=device)
 
         with ac:
             if int(args.sample_steps) > 1:
@@ -449,6 +493,7 @@ def run_inference(args: argparse.Namespace) -> None:
                     model,
                     mask=mask,
                     masked=masked,
+                    y=y,
                     num_steps=int(args.sample_steps),
                     eta=0.0,
                     prediction=prediction,
@@ -459,29 +504,55 @@ def run_inference(args: argparse.Namespace) -> None:
                     model,
                     mask=mask,
                     masked=masked,
+                    y=y,
                     t_value=infer_t,
                     prediction=prediction,
                     structure=structure,
                 ).float()
-        overall_metrics.update(pred, gt, mask)
-        if key in group_metrics:
-            group_metrics[key].update(pred, gt, mask)
-            group_counts[key] += 1
-        if dataset in dataset_metrics:
-            dataset_metrics[dataset].update(pred, gt, mask)
-            dataset_counts[dataset] += 1
 
-        gt_np = gt[0, 0].detach().cpu().numpy()
-        masked_np = masked[0, 0].detach().cpu().numpy()
-        pred_np = pred[0, 0].detach().cpu().numpy()
+        overall_metrics.update(pred, gt, mask)
+        batch_indices = indices[offset : offset + b]
+        offset += b
+
+        by_key_pos: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+        by_ds_pos: Dict[str, List[int]] = defaultdict(list)
+        for pos, idx in enumerate(batch_indices):
+            key = path_labels[int(idx)]
+            by_key_pos[key].append(pos)
+            by_ds_pos[key[0]].append(pos)
+
+        for key, pos_list in by_key_pos.items():
+            if key in group_metrics:
+                sel = torch.tensor(pos_list, device=device, dtype=torch.long)
+                group_metrics[key].update(pred[sel], gt[sel], mask[sel])
+                group_counts[key] += len(pos_list)
+        for ds_name, pos_list in by_ds_pos.items():
+            if ds_name in dataset_metrics:
+                sel = torch.tensor(pos_list, device=device, dtype=torch.long)
+                dataset_metrics[ds_name].update(pred[sel], gt[sel], mask[sel])
+                dataset_counts[ds_name] += len(pos_list)
 
         if args.save_npy:
-            np.save(os.path.join(matrix_dir, f"pred_{idx:05d}.npy"), pred_np)
-            np.save(os.path.join(matrix_dir, f"gt_{idx:05d}.npy"), gt_np)
-            np.save(os.path.join(matrix_dir, f"masked_{idx:05d}.npy"), masked_np)
-
-        if idx in viz_index_set:
-            viz_cache[idx] = (gt_np, masked_np, pred_np)
+            gt_all = gt[:, 0].detach().cpu().numpy()
+            masked_all = masked[:, 0].detach().cpu().numpy()
+            pred_all = pred[:, 0].detach().cpu().numpy()
+            for pos, idx in enumerate(batch_indices):
+                idx = int(idx)
+                gt_np, masked_np, pred_np = gt_all[pos], masked_all[pos], pred_all[pos]
+                np.save(os.path.join(matrix_dir, f"pred_{idx:05d}.npy"), pred_np)
+                np.save(os.path.join(matrix_dir, f"gt_{idx:05d}.npy"), gt_np)
+                np.save(os.path.join(matrix_dir, f"masked_{idx:05d}.npy"), masked_np)
+                if idx in viz_index_set:
+                    viz_cache[idx] = (gt_np, masked_np, pred_np)
+        else:
+            for pos, idx in enumerate(batch_indices):
+                idx = int(idx)
+                if idx in viz_index_set:
+                    viz_cache[idx] = (
+                        gt[pos, 0].detach().cpu().numpy(),
+                        masked[pos, 0].detach().cpu().numpy(),
+                        pred[pos, 0].detach().cpu().numpy(),
+                    )
 
     if os.path.isfile(metrics_csv):
         os.remove(metrics_csv)
