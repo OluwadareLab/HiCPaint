@@ -90,13 +90,22 @@ def group_indices_by_dataset_chromosome(
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
+    pre.add_argument("--out-folder-name", type=str, default=None)
     pre_args, _ = pre.parse_known_args(argv)
-    d = config_to_test_defaults(load_config(pre_args.config))
+    d = config_to_test_defaults(
+        load_config(pre_args.config, out_folder_name=pre_args.out_folder_name)
+    )
 
     p = argparse.ArgumentParser(
         description="Blind inpainting inference (settings from config by default)."
     )
     p.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
+    p.add_argument(
+        "--out-folder-name",
+        type=str,
+        default=d["out_folder_name"],
+        help="Optional subfolder under dir.output for all run outputs.",
+    )
     p.add_argument("--checkpoint", type=str, default=d["checkpoint"])
     p.add_argument("--dataset-dict", type=str, default=d["dataset_dict"])
     p.add_argument(
@@ -143,7 +152,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--max-zero-frac",
         type=float,
-        default=0.5,
+        default=d["max_zero_frac"],
         help="Drop maps with zero fraction > MAX_ZERO_FRAC (default 0.5; >= 1.0 disables).",
     )
     p.add_argument(

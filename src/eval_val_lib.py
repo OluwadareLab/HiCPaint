@@ -390,14 +390,21 @@ def _pick_winner(
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
+    pre.add_argument("--out-folder-name", type=str, default=None)
     pre_args, _ = pre.parse_known_args(argv)
-    cfg = load_config(pre_args.config)
+    cfg = load_config(pre_args.config, out_folder_name=pre_args.out_folder_name)
     d = config_to_train_defaults(cfg)
 
     p = argparse.ArgumentParser(
         description="Re-rank pareto/grid checkpoints on 100% of the validation set (never touches test)."
     )
     p.add_argument("--config", type=str, default=pre_args.config)
+    p.add_argument(
+        "--out-folder-name",
+        type=str,
+        default=d["out_folder_name"],
+        help="Optional subfolder under dir.output for all run outputs.",
+    )
     p.add_argument("--device", type=str, default=d["device"])
     p.add_argument("--output-dir", type=str, default=d["output_dir"])
     p.add_argument("--checkpoint-dir", type=str, default=d["checkpoint_dir"])
@@ -415,6 +422,20 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--image-size", type=int, default=d["image_size"])
     p.add_argument("--mask-size", type=int, default=d["mask_size"])
     p.add_argument("--mask-placement", choices=MASK_PLACEMENTS, default=d["mask_placement"])
+    p.add_argument(
+        "--max-zero-frac",
+        type=float,
+        default=d["max_zero_frac"],
+        help="Drop val maps with zero fraction > MAX_ZERO_FRAC (default 0.5; >= 1.0 disables).",
+    )
+    p.add_argument(
+        "--no-filter",
+        "--no-filter-sparse",
+        dest="max_zero_frac",
+        action="store_const",
+        const=1.0,
+        help="Disable sparsity filtering on val (keep all samples).",
+    )
     p.add_argument("--cache-features", action=argparse.BooleanOptionalAction, default=d["cache_features"])
     p.add_argument("--cache-dir", type=str, default=d["cache_dir"])
     p.add_argument("--use-amp", action=argparse.BooleanOptionalAction, default=d["use_amp"])
@@ -495,6 +516,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if bool(args.cache_features)
         else None
     )
+    max_zero_frac = float(args.max_zero_frac)
+    if not (0.0 <= max_zero_frac <= 1.0):
+        raise ValueError(f"max_zero_frac must be in [0, 1], got {max_zero_frac}")
     val_ds = CustomDataset(record_file=args.val_records, img_dir=args.img_dir).get_dataset(
         mask_size=args.mask_size,
         mask_placement=args.mask_placement,
@@ -502,7 +526,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         seed=int(args.seed),
         deterministic_masks=True,
         subset_fraction=1.0,
-        max_zero_frac=1.0,
+        max_zero_frac=max_zero_frac,
         cache_dir=cache_dir,
         verbose=True,
     )
@@ -525,10 +549,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     proxy_meter = ValImageMetrics().to(device)
     unseen_meter = ValImageMetrics().to(device)
 
+    sparse_desc = (
+        f"max_zero_frac={max_zero_frac:g}" if max_zero_frac < 1.0 else "sparse=all"
+    )
     write_log(
         f"100% Val Selection | candidates={len(candidates)} | n_val={n_val} "
         f"(proxy={len(proxy_set)}, unseen={n_val - len(proxy_set)}) | "
-        f"DDIM-{args.val_sample_steps}",
+        f"{sparse_desc} | DDIM-{args.val_sample_steps}",
         log_path,
     )
 

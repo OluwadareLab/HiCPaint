@@ -28,37 +28,6 @@ def append_csv_row(path: str, row: Mapping[str, object], fieldnames: Sequence[st
         writer.writerow({k: row.get(k, "") for k in fieldnames})
 
 
-def _detect_middle_cut(
-    finite_all: np.ndarray,
-) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
-    """Return ``((lo_ylim), (hi_ylim))`` when an empty vertical gap dominates the span."""
-    if finite_all.size < 2:
-        return None
-    ys = np.sort(finite_all)
-    total_span = float(ys[-1] - ys[0])
-    if total_span <= 1e-12:
-        return None
-    diffs = np.diff(ys)
-    idx = int(np.argmax(diffs))
-    max_gap = float(diffs[idx])
-    lo_span = float(ys[idx] - ys[0])
-    hi_span = float(ys[-1] - ys[idx + 1])
-    if max_gap < 0.45 * total_span or max_gap <= 1.5 * max(lo_span, hi_span, 1e-12):
-        return None
-    lo_pad = min(
-        0.12 * lo_span if lo_span > 1e-12 else 0.05 * max_gap,
-        0.25 * max_gap,
-    )
-    hi_pad = min(
-        0.12 * hi_span if hi_span > 1e-12 else 0.05 * max_gap,
-        0.25 * max_gap,
-    )
-    return (
-        (float(ys[0]) - lo_pad, float(ys[idx]) + lo_pad),
-        (float(ys[idx + 1]) - hi_pad, float(ys[-1]) + hi_pad),
-    )
-
-
 def _padded_bounds(lo: float, hi: float, pad_frac: float = 0.15) -> Tuple[float, float]:
     span = hi - lo
     pad = pad_frac * span if span > 1e-12 else max(0.05 * abs(lo), 1e-5)
@@ -127,15 +96,6 @@ def _plot_pair(
     ax.grid(True, alpha=0.3)
 
 
-def _draw_break_marks(ax_top: plt.Axes, ax_bot: plt.Axes) -> None:
-    d = 0.015
-    kw = {"color": "0.25", "clip_on": False, "linewidth": 1.0}
-    ax_top.plot((-d, +d), (-d, +d), transform=ax_top.transAxes, **kw)
-    ax_top.plot((1 - d, 1 + d), (-d, +d), transform=ax_top.transAxes, **kw)
-    ax_bot.plot((-d, +d), (1 - d, 1 + d), transform=ax_bot.transAxes, **kw)
-    ax_bot.plot((1 - d, 1 + d), (1 - d, 1 + d), transform=ax_bot.transAxes, **kw)
-
-
 def _render_error_cell(
     fig: plt.Figure,
     slot,
@@ -145,7 +105,7 @@ def _render_error_cell(
     title: str,
     zoom: bool = False,
 ) -> None:
-    """Render one error metric into ``slot`` (plain line plot; optional middle-cut/zoom)."""
+    """Render one error metric into ``slot`` (plain line plot; optional inset zoom)."""
     finite_all = np.concatenate([tr[np.isfinite(tr)], va[np.isfinite(va)]])
     marker = "o" if ep.size <= 15 else None
 
@@ -155,26 +115,6 @@ def _render_error_cell(
         ax.text(0.5, 0.5, "waiting for unlock", ha="center", va="center", color="0.5")
         ax.set_xlabel("step")
         ax.grid(True, alpha=0.3)
-        return
-
-    cut = _detect_middle_cut(finite_all)
-    if cut is not None:
-        lo_lim, hi_lim = cut
-        sub = slot.subgridspec(2, 1, height_ratios=[1.0, 1.3], hspace=0.08)
-        ax_top = fig.add_subplot(sub[0])
-        ax_bot = fig.add_subplot(sub[1], sharex=ax_top)
-        _plot_pair(ax_top, ep, tr, va, marker)
-        _plot_pair(ax_bot, ep, tr, va, marker)
-        ax_top.set_ylim(*hi_lim)
-        ax_bot.set_ylim(*lo_lim)
-        ax_top.spines["bottom"].set_visible(False)
-        ax_bot.spines["top"].set_visible(False)
-        ax_top.tick_params(labelbottom=False, bottom=False)
-        _draw_break_marks(ax_top, ax_bot)
-        ax_top.set_title(f"{title} (cut)")
-        ax_bot.set_xlabel("step")
-        if ax_top.get_legend_handles_labels()[0]:
-            ax_top.legend(loc="upper right", fontsize=8)
         return
 
     ax = fig.add_subplot(slot)

@@ -3,8 +3,9 @@
 # Overrides vs cwm5: {'model': {'depth': 4, 'structure_depth': 2}, 'training': {'weight_decay': 0.05, 'max_steps': 40000}}
 device: cuda
 dir:
-  model_state: /home/hc0783@unt.ad.unt.edu/workspace/hicpaint/output/ablations/14_b04_wd_005/checkpoints
   output: /home/hc0783@unt.ad.unt.edu/workspace/hicpaint/output/ablations/14_b04_wd_005
+  out_folder_name: ''
+  model_state: ${dir.output}/checkpoints
   data: /mnt/data/hc078/hicpaint/patches/dataset_dict_5000_256
   image: /mnt/data/hc078/hicpaint/patches
 file:
@@ -25,6 +26,7 @@ data:
   num_workers: 8
   seed: 42
   subset_fraction: 1.0
+  max_zero_frac: 0.5
   cache_features: true
   cache_dir: ''
 training:
@@ -48,6 +50,7 @@ training:
   warmup_steps: 2500
   grad_clip: 1.0
   patience: 0
+  early_stop_min_delta: 0.005
   ema_decay: 0.9995
   use_amp: true
   use_compile: true
@@ -68,7 +71,7 @@ training:
   adv_mse_threshold: 0.4
   adv_t_max_frac: 0.4
   adaptive_adv: true
-  adv_lambda_max: 1.0e4
+  adv_lambda_max: 20.0
   fm_weight: 2.0
   d_lr: 0.0001
   adv_real_label: 0.9

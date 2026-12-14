@@ -126,7 +126,8 @@ def build_dataloaders(
     num_workers: int = 4,
     seed: int = 42,
     subset_fraction: float = 1.0,
-    test_max_zero_frac: float = 0.5,
+    max_zero_frac: float = 0.5,
+    test_max_zero_frac: Optional[float] = None,
     distributed: bool = False,
     rank: int = 0,
     world_size: int = 1,
@@ -139,7 +140,10 @@ def build_dataloaders(
     cache_dir: Optional[str] = None,
 ) -> Tuple[Dict[str, DataLoader], Dict[str, Optional[DistributedSampler]]]:
     """Build loaders from exclusive .train/.val/.test files (no internal split)."""
-    test_zf = float(test_max_zero_frac)
+    zf = float(max_zero_frac)
+    if not (0.0 <= zf <= 1.0):
+        raise ValueError(f"max_zero_frac must be in [0, 1], got {zf}")
+    test_zf = zf if test_max_zero_frac is None else float(test_max_zero_frac)
     if not (0.0 <= test_zf <= 1.0):
         raise ValueError(f"test_max_zero_frac must be in [0, 1], got {test_zf}")
     val_bs = int(eval_batch_size) if eval_batch_size is not None else int(batch_size)
@@ -163,7 +167,7 @@ def build_dataloaders(
             raise FileNotFoundError(f"Missing record file: {record_file}")
         # Different seed offset per split so subsets don't share the same indices.
         split_seed = int(seed) + {"train": 0, "val": 1, "test": 2}[split]
-        max_zero_frac = test_zf if split == "test" else 0.5
+        split_zf = test_zf if split == "test" else zf
         split_t0 = time.perf_counter()
         dataset: ImageDataset = CustomDataset(
             record_file=record_file,
@@ -175,7 +179,7 @@ def build_dataloaders(
             deterministic_masks=deterministic,
             image_size=image_size,
             subset_fraction=subset_fraction,
-            max_zero_frac=max_zero_frac,
+            max_zero_frac=split_zf,
             verbose=False,
             cache_dir=cache_dir,
         )
@@ -305,7 +309,7 @@ class LossConfig:
     adv_weight: float = 0.05
     adv_t_max_frac: float = 1.0
     adaptive_adv: bool = False
-    adv_lambda_max: float = 1.0e4
+    adv_lambda_max: float = 20.0
     fm_weight: float = 0.0
     min_snr_gamma: float = 0.0
     high_t_bias: float = 0.0
@@ -1104,6 +1108,15 @@ def _infinite_batches(
         epoch += 1
 
 
+def _all_reduce_bool(ok: bool, device: torch.device, world_size: int) -> bool:
+    """Return True iff every DDP rank reports ``ok``."""
+    if int(world_size) > 1 and dist.is_initialized():
+        flag = torch.tensor([1 if ok else 0], device=device, dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        return bool(flag.item())
+    return ok
+
+
 def _merge_train_window(
     acc: Optional[Dict[str, Any]],
     chunk: Dict[str, float],
@@ -1118,6 +1131,8 @@ def _merge_train_window(
             "weighted": {},
             "time": 0.0,
             "samples": 0.0,
+            "skipped_g_steps": 0,
+            "skipped_d_steps": 0,
             "bucket_sums": {"low": 0.0, "mid": 0.0, "high": 0.0},
             "bucket_counts": {"low": 0, "mid": 0, "high": 0},
         }
@@ -1127,8 +1142,16 @@ def _merge_train_window(
     acc["samples"] += float(chunk.get("samples_per_sec", 0.0)) * float(
         chunk.get("train_time", 0.0)
     )
+    acc["skipped_g_steps"] += int(chunk.get("skipped_g_steps", 0))
+    acc["skipped_d_steps"] += int(chunk.get("skipped_d_steps", 0))
     for k, v in chunk.items():
-        if k in ("samples_per_sec", "train_time", "train_steps_done"):
+        if k in (
+            "samples_per_sec",
+            "train_time",
+            "train_steps_done",
+            "skipped_g_steps",
+            "skipped_d_steps",
+        ):
             continue
         if k.startswith("train_mse_") and k.split("_")[-1] in ("low", "mid", "high"):
             continue
@@ -1146,6 +1169,8 @@ def _finalize_train_window(acc: Dict[str, Any]) -> Dict[str, float]:
     elapsed = max(1e-6, float(acc["time"]))
     out["train_time"] = elapsed
     out["samples_per_sec"] = float(acc["samples"]) / elapsed
+    out["skipped_g_steps"] = float(acc.get("skipped_g_steps", 0))
+    out["skipped_d_steps"] = float(acc.get("skipped_d_steps", 0))
     return out
 
 
@@ -1209,6 +1234,9 @@ def train_steps(
     b_sums_t = torch.zeros(3, device=device, dtype=torch.float64)
     b_cnts_t = torch.zeros(3, device=device, dtype=torch.int64)
     n_batches = 0
+    n_d_batches = 0
+    skipped_g_steps = 0
+    skipped_d_steps = 0
     steps_done = 0
     total_samples = 0
     end_step = global_step + max(0, int(num_steps))
@@ -1250,10 +1278,6 @@ def train_steps(
             x0_pred = schedule.predict_x0_from_eps(x_t, t, eps)
         pred = _compose(mask, masked, x0_pred).float()
 
-        with torch.no_grad():
-            per_sample = _per_sample_masked_mse(base_pred, base_target, mask)
-            _accumulate_bucket_mse(b_sums_t, b_cnts_t, per_sample, t, n_t)
-
         rec = _compute_rec_losses(
             base_pred=base_pred,
             base_target=base_target,
@@ -1282,7 +1306,12 @@ def train_steps(
         zero = pred.new_zeros(())
         loss_fm = zero
         raw_d = unwrap_model(disc)
-        if use_adv:
+        pred_ok = (
+            bool(torch.isfinite(pred).all().item() and torch.isfinite(gt).all().item())
+            if use_adv
+            else True
+        )
+        if use_adv and pred_ok:
             # Skip computing unused disc parameter gradients during G's backward.
             for p in raw_d.parameters():
                 p.requires_grad_(False)
@@ -1308,6 +1337,7 @@ def train_steps(
         adv_lam = pred.new_ones(())
         if (
             use_adv
+            and pred_ok
             and cfg.adaptive_adv
             and adv_w is not None
             and bool(adv_w.any().item())
@@ -1321,67 +1351,112 @@ def train_steps(
         loss_g = (
             loss_rec + cfg.adv_weight * adv_lam * loss_adv_g + cfg.fm_weight * loss_fm
         )
-        try:
-            loss_g.backward()
-        finally:
-            if use_adv:
-                for p in raw_d.parameters():
-                    p.requires_grad_(True)
-        max_norm = float(grad_clip) if float(grad_clip) > 0 else float("inf")
-        grad_norm_t = nn.utils.clip_grad_norm_(model.parameters(), max_norm)
-        optimizer_g.step()
-        if ema is not None:
-            ema.update(model, step=global_step + 1)
+        if torch.isfinite(loss_g).item():
+            try:
+                loss_g.backward()
+            finally:
+                if use_adv and pred_ok:
+                    for p in raw_d.parameters():
+                        p.requires_grad_(True)
+            max_norm = float(grad_clip) if float(grad_clip) > 0 else float("inf")
+            grad_norm_t = nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+            g_ok = _all_reduce_bool(
+                bool(torch.isfinite(grad_norm_t).item()),
+                device,
+                world_size,
+            )
+        else:
+            grad_norm_t = loss_g.detach()
+            g_ok = _all_reduce_bool(False, device, world_size)
+        if g_ok:
+            optimizer_g.step()
+            if ema is not None:
+                ema.update(model, step=global_step + 1)
+            scheduler.step()
+        else:
+            optimizer_g.zero_grad(set_to_none=True)
+            skipped_g_steps += 1
 
         if use_adv:
-            optimizer_d.zero_grad(set_to_none=True)
-            real_in = _disc_input(gt, mask, masked)
-            fake_in = _disc_input(pred.detach(), mask, masked)
-            do_r1 = cfg.d_r1_gamma > 0 and (global_step % max(1, cfg.d_r1_every) == 0)
-            if do_r1:
-                real_in = real_in.detach().requires_grad_(True)
-            real_logits, fake_logits = disc(
-                torch.cat([real_in, fake_in], dim=0)
-            ).chunk(2, dim=0)
-            loss_d = adv_loss.d_loss(
-                real_logits.float(), fake_logits.float(), sample_weight=adv_w
+            d_input_ok = _all_reduce_bool(
+                g_ok and pred_ok, device, world_size
             )
-            if do_r1:
-                loss_d = loss_d + 0.5 * cfg.d_r1_gamma * r1_penalty(
-                    real_logits.float(), real_in
+            if d_input_ok:
+                optimizer_d.zero_grad(set_to_none=True)
+                real_in = _disc_input(gt, mask, masked)
+                fake_in = _disc_input(pred.detach(), mask, masked)
+                do_r1 = cfg.d_r1_gamma > 0 and (
+                    global_step % max(1, cfg.d_r1_every) == 0
                 )
-            loss_d.backward()
-            if grad_clip > 0:
-                nn.utils.clip_grad_norm_(disc.parameters(), grad_clip)
-            optimizer_d.step()
+                if do_r1:
+                    real_in = real_in.detach().requires_grad_(True)
+                real_logits, fake_logits = disc(
+                    torch.cat([real_in, fake_in], dim=0)
+                ).chunk(2, dim=0)
+                loss_d = adv_loss.d_loss(
+                    real_logits.float(), fake_logits.float(), sample_weight=adv_w
+                )
+                if do_r1:
+                    loss_d = loss_d + 0.5 * cfg.d_r1_gamma * r1_penalty(
+                        real_logits.float(), real_in
+                    )
+                loss_d.backward()
+                d_max_norm = float(grad_clip) if float(grad_clip) > 0 else float("inf")
+                grad_norm_d = nn.utils.clip_grad_norm_(disc.parameters(), d_max_norm)
+                d_ok = _all_reduce_bool(
+                    bool(
+                        torch.isfinite(loss_d).item()
+                        and torch.isfinite(grad_norm_d).item()
+                    ),
+                    device,
+                    world_size,
+                )
+                if d_ok:
+                    optimizer_d.step()
+                else:
+                    optimizer_d.zero_grad(set_to_none=True)
+                    skipped_d_steps += 1
+            else:
+                optimizer_d.zero_grad(set_to_none=True)
+                loss_d = zero
+                d_ok = False
+                skipped_d_steps += 1
         else:
             loss_d = zero
+            d_ok = True
 
-        scheduler.step()
         global_step += 1
         steps_done += 1
         total_samples += b * max(1, int(world_size))
-        batch_losses = {
-            "mse": loss_mse,
-            "base": loss_base,
-            "x0_l1": loss_x0_l1,
-            "ssim": loss_ssim,
-            "strat": loss_strat,
-            "insul": loss_insul,
-            "grad": loss_grad,
-            "dist": loss_dist,
-            "spec": loss_spec,
-            "rec": loss_rec,
-            "adv_g": loss_adv_g,
-            "adv_lam": adv_lam,
-            "fm": loss_fm,
-            "adv_d": loss_d,
-            "total": loss_g,
-            "grad_norm": grad_norm_t,
-        }
-        for key, value in batch_losses.items():
-            sums[key] += value.detach().to(torch.float64)
-        n_batches += 1
+        if g_ok:
+            with torch.no_grad():
+                per_sample = _per_sample_masked_mse(
+                    base_pred.detach(), base_target.detach(), mask
+                )
+                _accumulate_bucket_mse(b_sums_t, b_cnts_t, per_sample, t, n_t)
+            batch_losses = {
+                "mse": loss_mse,
+                "base": loss_base,
+                "x0_l1": loss_x0_l1,
+                "ssim": loss_ssim,
+                "strat": loss_strat,
+                "insul": loss_insul,
+                "grad": loss_grad,
+                "dist": loss_dist,
+                "spec": loss_spec,
+                "rec": loss_rec,
+                "adv_g": loss_adv_g,
+                "adv_lam": adv_lam,
+                "fm": loss_fm,
+                "total": loss_g,
+                "grad_norm": grad_norm_t,
+            }
+            for key, value in batch_losses.items():
+                sums[key] += value.detach().to(torch.float64)
+            n_batches += 1
+        if d_ok:
+            sums["adv_d"] += loss_d.detach().to(torch.float64)
+            n_d_batches += 1
         pbar.update(1)
         if log_every > 0 and (
             global_step % log_every == 0 or steps_done == int(num_steps)
@@ -1389,17 +1464,19 @@ def train_steps(
             postfix = {
                 "step": f"{global_step}"
                 + (f"/{total_target}" if total_target else ""),
-                "loss": f"{float(loss_g.item()):.4f}",
-                "mse": f"{float(loss_mse.item()):.4f}",
-                "gnorm": f"{float(grad_norm_t.item()):.2f}",
+                "loss": f"{float(loss_g.item()):.4f}" if g_ok else "skip",
+                "mse": f"{float(loss_mse.item()):.4f}" if g_ok else "skip",
+                "gnorm": f"{float(grad_norm_t.item()):.2f}" if g_ok else "skip",
                 "lr": f"{optimizer_g.param_groups[0]['lr']:.2e}",
             }
-            if use_ssim:
+            if g_ok and use_ssim:
                 postfix["ssim"] = f"{float(loss_ssim.item()):.4f}"
-            if use_struct and cfg.strat_weight > 0:
+            if g_ok and use_struct and cfg.strat_weight > 0:
                 postfix["strat"] = f"{float(loss_strat.item()):.4f}"
-            if use_adv:
+            if g_ok and use_adv:
                 postfix["adv_g"] = f"{float(loss_adv_g.item()):.4f}"
+            if skipped_g_steps or skipped_d_steps:
+                postfix["skip"] = f"{skipped_g_steps}/{skipped_d_steps}"
             pbar.set_postfix(postfix)
 
     pbar.close()
@@ -1407,7 +1484,11 @@ def train_steps(
     optimizer_d.zero_grad(set_to_none=True)
     train_elapsed = max(1e-6, time.perf_counter() - loop_t0)
     denom = max(1, n_batches)
-    metrics = {f"train_{k}": float(v.item()) / denom for k, v in sums.items()}
+    d_denom = max(1, n_d_batches)
+    metrics = {
+        f"train_{k}": float(v.item()) / (d_denom if k == "adv_d" else denom)
+        for k, v in sums.items()
+    }
     metrics["train_loss"] = metrics.pop("train_total")
     metrics["grad_norm"] = metrics.pop("train_grad_norm")
     bucket_sums, bucket_counts = _buckets_to_dicts(b_sums_t, b_cnts_t)
@@ -1415,6 +1496,8 @@ def train_steps(
     metrics["train_time"] = train_elapsed
     metrics["samples_per_sec"] = float(total_samples) / train_elapsed
     metrics["train_steps_done"] = float(steps_done)
+    metrics["skipped_g_steps"] = float(skipped_g_steps)
+    metrics["skipped_d_steps"] = float(skipped_d_steps)
     return metrics, global_step, bucket_sums, bucket_counts
 
 
@@ -1436,6 +1519,7 @@ def save_checkpoint(
     sel_history: Optional[List[Dict[str, float]]] = None,
     best_epoch: Optional[int] = None,
     best_val_loss: Optional[float] = None,
+    best_early_stop_score: Optional[float] = None,
     evals_no_improve: int = 0,
     hist_steps: Optional[List[int]] = None,
     hist_errors: Optional[Dict[str, Tuple[List[float], List[float]]]] = None,
@@ -1452,6 +1536,11 @@ def save_checkpoint(
             "best_val": best_score,  # alias for older resume paths
             "best_val_loss": (
                 float(best_val_loss) if best_val_loss is not None else float("inf")
+            ),
+            "best_early_stop_score": (
+                float(best_early_stop_score)
+                if best_early_stop_score is not None
+                else float("-inf")
             ),
             "evals_no_improve": int(evals_no_improve),
             "hist_steps": list(hist_steps or []),
@@ -1509,6 +1598,25 @@ def save_best_weights(
         },
         path,
     )
+
+
+def _update_early_stopping(
+    sel_score: float,
+    best_early_stop_score: float,
+    evals_no_improve: int,
+    *,
+    global_step: int,
+    min_step: int,
+    min_delta: float,
+) -> Tuple[float, int]:
+    """Update tolerance-aware early-stopping state from raw ``sel_score``."""
+    if int(global_step) < int(min_step):
+        return best_early_stop_score, evals_no_improve
+    if not math.isfinite(sel_score):
+        return best_early_stop_score, evals_no_improve + 1
+    if not math.isfinite(best_early_stop_score) or sel_score > best_early_stop_score + float(min_delta):
+        return float(sel_score), 0
+    return best_early_stop_score, evals_no_improve + 1
 
 
 def train(args: argparse.Namespace) -> None:
@@ -1605,6 +1713,11 @@ def train(args: argparse.Namespace) -> None:
             if float(args.subset_fraction) < 1.0
             else ""
         )
+        sparse_part = (
+            f" | max_zero_frac={float(args.max_zero_frac):g}"
+            if float(args.max_zero_frac) < 1.0
+            else " | sparse=all"
+        )
         test_sparse_part = (
             f" | test_max_zero_frac={float(args.test_max_zero_frac):g}"
             if float(args.test_max_zero_frac) < 1.0
@@ -1615,7 +1728,7 @@ def train(args: argparse.Namespace) -> None:
             f"mask={args.mask_size} ({args.mask_placement}) | "
             f"batch_size={args.batch_size} eval_batch_size={args.eval_batch_size} | "
             f"workers={args.num_workers} | "
-            f"seed={args.seed}{subset_part}{test_sparse_part}",
+            f"seed={args.seed}{subset_part}{sparse_part}{test_sparse_part}",
             log_path,
         )
 
@@ -1634,6 +1747,7 @@ def train(args: argparse.Namespace) -> None:
         num_workers=args.num_workers,
         seed=args.seed,
         subset_fraction=float(args.subset_fraction),
+        max_zero_frac=float(args.max_zero_frac),
         test_max_zero_frac=float(args.test_max_zero_frac),
         distributed=distributed,
         rank=rank,
@@ -1723,12 +1837,18 @@ def train(args: argparse.Namespace) -> None:
             if val_sample_every_cfg > 0
             else " | Bench=off (post-train 100% val via scripts/select_best_val.py)"
         )
+        patience_desc = (
+            f"Patience={int(args.patience)} (min_delta={float(args.early_stop_min_delta):g})"
+            if int(args.patience) > 0
+            else "Patience=off"
+        )
         write_log(
             f"Eval  | Quick (every {args.val_loss_every:,} steps, stratified): "
             f"{len(quick_1step_indices):,} 1-step/loss ({args.val_loss_timesteps}t) + "
             f"{len(ddim_quick_indices)} DDIM-{args.val_sample_steps}"
             f"{bench_desc} | "
             f"GridSave={int(getattr(args, 'val_grid_every', 0)):,} | "
+            f"{patience_desc} | "
             f"Viz={viz_indices} (no title)",
             log_path,
         )
@@ -1878,7 +1998,13 @@ def train(args: argparse.Namespace) -> None:
 
     best_score = float("-inf")
     best_val_loss = float("inf")
+    best_early_stop_score = float("-inf")
     evals_no_improve = 0
+    early_stop_min_delta = float(getattr(args, "early_stop_min_delta", 0.005))
+    if early_stop_min_delta < 0.0:
+        raise ValueError(
+            f"early_stop_min_delta must be >= 0, got {early_stop_min_delta}"
+        )
     ssim_unlocked = False
     adv_unlocked = False
     struct_unlocked = False
@@ -1942,6 +2068,31 @@ def train(args: argparse.Namespace) -> None:
             if "step" not in row and "epoch" in row:
                 row["step"] = int(row["epoch"])
         best_step = ckpt.get("best_step", ckpt.get("best_epoch"))
+        if "best_early_stop_score" in ckpt:
+            best_early_stop_score = float(ckpt["best_early_stop_score"])
+        elif sel_history:
+            min_step = int(args.best_min_step)
+            scores = [
+                masked_selection_score(
+                    {
+                        "hicrep_masked": row.get("hicrep", float("nan")),
+                        "ssim_masked": row.get("ssim", float("nan")),
+                        "fid_masked": row.get("fid", float("nan")),
+                        "psnr_masked": row.get("psnr", float("nan")),
+                    },
+                    w_psnr=float(args.best_psnr_weight),
+                    w_ssim=float(args.best_ssim_weight),
+                    w_fid=float(args.best_fid_weight),
+                    w_hicrep=float(args.best_hicrep_weight),
+                )
+                for row in sel_history
+                if int(row.get("step", row.get("epoch", -1))) >= min_step
+            ]
+            finite_scores = [s for s in scores if math.isfinite(s)]
+            if finite_scores:
+                best_early_stop_score = max(finite_scores)
+        elif str(args.best_selection).strip().lower() != "balanced" and math.isfinite(best_score):
+            best_early_stop_score = best_score
         ema_ckpt = ckpt.get("ema_model", ckpt.get("ema"))
         if ema is not None and ema_ckpt is not None:
             ema_state = {
@@ -2185,6 +2336,13 @@ def train(args: argparse.Namespace) -> None:
                         ),
                         log_path,
                     )
+                    skipped_g = int(combined_metrics.get("skipped_g_steps", 0))
+                    skipped_d = int(combined_metrics.get("skipped_d_steps", 0))
+                    if skipped_g > 0 or skipped_d > 0:
+                        write_log(
+                            f"  Guard   | skipped non-finite steps: G={skipped_g} D={skipped_d}",
+                            log_path,
+                        )
                     write_log(
                         "  Val     | "
                         + _format_val_loss_metrics(
@@ -2390,7 +2548,6 @@ def train(args: argparse.Namespace) -> None:
                             )
 
                     if allow_selection and improved:
-                        evals_no_improve = 0
                         src_viz = os.path.join(
                             viz_dir, f"sample_step_{int(best_step):07d}.png"
                         )
@@ -2434,14 +2591,23 @@ def train(args: argparse.Namespace) -> None:
                             f"viz={best_viz_path}",
                             log_path,
                         )
-                    elif allow_selection:
-                        evals_no_improve += 1
+
+                    if allow_selection:
+                        best_early_stop_score, evals_no_improve = _update_early_stopping(
+                            sel_score,
+                            best_early_stop_score,
+                            evals_no_improve,
+                            global_step=global_step,
+                            min_step=int(args.best_min_step),
+                            min_delta=early_stop_min_delta,
+                        )
 
                     stop = allow_selection and args.patience > 0 and evals_no_improve >= args.patience
                     if stop:
                         write_log(
                             f"Early stopping at step {global_step} "
-                            f"(no improvement for {args.patience} evals)",
+                            f"(no raw sel_score improvement > {early_stop_min_delta:g} "
+                            f"for {args.patience} evals; best_sel_score={best_early_stop_score:.4f})",
                             log_path,
                         )
 
@@ -2456,7 +2622,7 @@ def train(args: argparse.Namespace) -> None:
                         ddim_metrics_cur,
                     )
 
-                if do_periodic_save or improved:
+                if do_periodic_save or improved or stop:
                     save_checkpoint(
                         ckpt_path,
                         model,
@@ -2475,6 +2641,7 @@ def train(args: argparse.Namespace) -> None:
                         sel_history=sel_history,
                         best_epoch=best_step,
                         best_val_loss=best_val_loss,
+                        best_early_stop_score=best_early_stop_score,
                         evals_no_improve=evals_no_improve,
                         hist_steps=hist_steps,
                         hist_errors=hist_errors,
@@ -2554,11 +2721,20 @@ def train(args: argparse.Namespace) -> None:
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
+    pre.add_argument("--out-folder-name", type=str, default=None)
     pre_args, _ = pre.parse_known_args(argv)
-    d = config_to_train_defaults(load_config(pre_args.config))
+    d = config_to_train_defaults(
+        load_config(pre_args.config, out_folder_name=pre_args.out_folder_name)
+    )
 
     p = argparse.ArgumentParser(description="Train Diffusion Vision Transformer (Hi-C)")
     p.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
+    p.add_argument(
+        "--out-folder-name",
+        type=str,
+        default=d["out_folder_name"],
+        help="Optional subfolder under dir.output for all run outputs.",
+    )
     p.add_argument(
         "--record-prefix",
         type=str,
@@ -2671,7 +2847,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--patience",
         type=int,
         default=d["patience"],
-        help="Early-stop after N Tier-2 evals without improvement; 0 disables.",
+        help="Early-stop after N evals without raw sel_score gain > early_stop_min_delta; 0 disables.",
+    )
+    p.add_argument(
+        "--early-stop-min-delta",
+        type=float,
+        default=d["early_stop_min_delta"],
+        help="Minimum raw sel_score improvement required to reset early-stopping patience.",
     )
     p.add_argument(
         "--save-every",
@@ -2950,12 +3132,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Feature cache directory (default: <img_dir>/.hicpaint_cache).",
     )
     p.add_argument(
+        "--max-zero-frac",
+        type=float,
+        default=d["max_zero_frac"],
+        help="Drop train/val maps with zero fraction > MAX_ZERO_FRAC "
+        "(default 0.5; >= 1.0 disables).",
+    )
+    p.add_argument(
         "--filter-test-sparse",
         dest="test_max_zero_frac",
         nargs="?",
         type=float,
         const=0.5,
-        default=0.5,
+        default=d["max_zero_frac"],
         metavar="MAX_ZERO_FRAC",
         help="Apply sparsity filtering to the test dataset (drop maps with zero "
         "fraction > MAX_ZERO_FRAC; default 0.5).",

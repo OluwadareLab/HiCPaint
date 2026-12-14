@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Union, get_args, get_origin, get_type_hints
@@ -15,6 +16,7 @@ class DirConfig:
     image: str
     model_state: str
     output: str
+    out_folder_name: str = ""
 
 
 @dataclass
@@ -39,6 +41,7 @@ class DataConfig:
     num_workers: int = 8
     seed: int = 42
     subset_fraction: float = 1.0
+    max_zero_frac: float = 0.5
     cache_features: bool = True
     cache_dir: str = ""
 
@@ -66,6 +69,7 @@ class TrainingConfig:
     warmup_steps: int = 2500
     grad_clip: float = 1.0
     patience: int = 0
+    early_stop_min_delta: float = 0.005
     ema_decay: float = 0.9995
     use_amp: bool = True
     use_compile: bool = True
@@ -86,7 +90,7 @@ class TrainingConfig:
     adv_mse_threshold: float = 0.4
     adv_t_max_frac: float = 1.0
     adaptive_adv: bool = False
-    adv_lambda_max: float = 1.0e4
+    adv_lambda_max: float = 20.0
     fm_weight: float = 0.0
     d_lr: float = 1.0e-4
     adv_real_label: float = 0.9
@@ -190,10 +194,44 @@ def _from_dict(cls: type, data: Any) -> Any:
     return cls(**kwargs)
 
 
-def load_config(path: Union[str, Path, None] = None) -> Config:
+def _apply_out_folder_name(raw: Any, out_folder_name: Optional[str] = None) -> None:
+    """Append ``dir.out_folder_name`` (or CLI override) to ``dir.output`` before resolving."""
+    if not OmegaConf.is_dict(raw) or raw.get("dir") is None:
+        return
+    if out_folder_name is not None:
+        folder = str(out_folder_name).strip()
+        raw.dir.out_folder_name = folder
+    else:
+        folder = str(OmegaConf.select(raw, "dir.out_folder_name", default="") or "").strip()
+        raw.dir.out_folder_name = folder
+    if not folder:
+        return
+    folder_path = Path(folder)
+    if folder_path.is_absolute() or ".." in folder_path.parts or folder in (".", "./"):
+        raise ValueError(
+            f"dir.out_folder_name must be a relative subfolder name, got {folder!r}"
+        )
+    base_output = os.path.normpath(str(OmegaConf.select(raw, "dir.output")))
+    new_output = os.path.join(base_output, *folder_path.parts)
+    raw_model_state = raw.dir.get("model_state")
+    if isinstance(raw_model_state, str) and "${dir.output}" not in raw_model_state:
+        resolved_ms = os.path.normpath(str(OmegaConf.select(raw, "dir.model_state")))
+        if resolved_ms == base_output or resolved_ms.startswith(base_output + os.sep):
+            rel_ms = os.path.relpath(resolved_ms, base_output)
+            raw.dir.model_state = (
+                new_output if rel_ms == "." else os.path.join(new_output, rel_ms)
+            )
+    raw.dir.output = new_output
+
+
+def load_config(
+    path: Union[str, Path, None] = None,
+    out_folder_name: Optional[str] = None,
+) -> Config:
     """Load and resolve ``config.yaml`` (OmegaConf ``${...}`` interpolation)."""
     cfg_path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
     raw = OmegaConf.load(str(cfg_path))
+    _apply_out_folder_name(raw, out_folder_name=out_folder_name)
     resolved = OmegaConf.to_container(raw, resolve=True)
     if not isinstance(resolved, dict):
         raise TypeError(f"Config root must be a mapping, got {type(resolved)}")
@@ -210,6 +248,7 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "test_records": cfg.file.test_records,
         "img_dir": cfg.dir.image,
         "output_dir": cfg.dir.output,
+        "out_folder_name": cfg.dir.out_folder_name,
         "checkpoint_dir": cfg.dir.model_state,
         "log_path": cfg.file.log,
         "val_metrics_csv": cfg.file.val_metrics,
@@ -239,6 +278,7 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "warmup_steps": cfg.training.warmup_steps,
         "grad_clip": cfg.training.grad_clip,
         "patience": cfg.training.patience,
+        "early_stop_min_delta": cfg.training.early_stop_min_delta,
         "save_every": cfg.training.save_every,
         "ema_decay": cfg.training.ema_decay,
         "use_amp": cfg.training.use_amp,
@@ -283,6 +323,7 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "mask_size": cfg.data.mask_size,
         "mask_placement": cfg.data.mask_placement,
         "subset_fraction": cfg.data.subset_fraction,
+        "max_zero_frac": cfg.data.max_zero_frac,
         "cache_features": cfg.data.cache_features,
         "cache_dir": cfg.data.cache_dir,
         "patch_size": cfg.model.patch_size,
@@ -333,6 +374,7 @@ def config_to_test_defaults(cfg: Config) -> Dict[str, Any]:
         "record_file": split_records[split],
         "img_dir": cfg.dir.image,
         "output_dir": cfg.file.test_hic_map,
+        "out_folder_name": cfg.dir.out_folder_name,
         "device": cfg.device,
         "batch_size": cfg.inference.batch_size,
         "num_samples": cfg.inference.num_samples,
@@ -340,6 +382,7 @@ def config_to_test_defaults(cfg: Config) -> Dict[str, Any]:
         "mask_size": cfg.data.mask_size,
         "mask_placement": cfg.data.mask_placement,
         "subset_fraction": cfg.data.subset_fraction,
+        "max_zero_frac": cfg.data.max_zero_frac,
         "cache_features": cfg.data.cache_features,
         "cache_dir": cfg.data.cache_dir,
         "image_size": cfg.model.image_size,
