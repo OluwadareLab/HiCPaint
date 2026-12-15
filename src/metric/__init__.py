@@ -1,4 +1,7 @@
 from .image_metrics import (
+    BatchMetricFeatures,
+    MetricAccumulator,
+    SharedMetricExtractor,
     ValImageMetrics,
     balanced_pick,
     balanced_score,
@@ -7,6 +10,9 @@ from .image_metrics import (
 )
 
 __all__ = [
+    "BatchMetricFeatures",
+    "MetricAccumulator",
+    "SharedMetricExtractor",
     "ValImageMetrics",
     "balanced_pick",
     "balanced_score",

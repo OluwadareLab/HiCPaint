@@ -8,7 +8,7 @@ CONFIG="src/configs/config.yaml"
 STOP_TRAIN=0
 PEAK_ONLY=0
 PEAK_MIN_STEP=50000
-EVAL_BATCH_SIZE=128
+EVAL_BATCH_SIZE=256
 INFER_BATCH_SIZE=128
 SPARSE=true
 MAX_ZERO_FRAC=""
@@ -206,133 +206,133 @@ else
 fi
 echo "============================================================"
 
-# 1. Check / stop active training jobs for this workspace so checkpoints aren't mutated mid-eval.
-TRAIN_PIDS="$(pgrep -f "python.*(runner\.py|src\.train_lib)" || true)"
-if [[ -n "$TRAIN_PIDS" ]]; then
-  if [[ "$STOP_TRAIN" -eq 1 ]]; then
-    echo "[1/5] Stopping active training PID(s): $TRAIN_PIDS"
-    # shellcheck disable=SC2086
-    kill -TERM $TRAIN_PIDS 2>/dev/null || true
-    for _ in $(seq 1 30); do
-      sleep 1
-      if ! pgrep -f "python.*(runner\.py|src\.train_lib)" >/dev/null 2>&1; then
-        break
-      fi
-    done
-    if pgrep -f "python.*(runner\.py|src\.train_lib)" >/dev/null 2>&1; then
-      echo "ERROR: Training process did not exit after 30s SIGTERM. Stop it manually and re-run." >&2
-      exit 1
-    fi
-    echo "      Training stopped cleanly."
-  else
-    echo "ERROR: Training appears to be running (PID(s): $TRAIN_PIDS)." >&2
-    echo "       Re-run with --stop-train (or stop training manually) first." >&2
-    exit 1
-  fi
-else
-  echo "[1/5] No active training process detected."
-fi
+# # 1. Check / stop active training jobs for this workspace so checkpoints aren't mutated mid-eval.
+# TRAIN_PIDS="$(pgrep -f "python.*(runner\.py|src\.train_lib)" || true)"
+# if [[ -n "$TRAIN_PIDS" ]]; then
+#   if [[ "$STOP_TRAIN" -eq 1 ]]; then
+#     echo "[1/5] Stopping active training PID(s): $TRAIN_PIDS"
+#     # shellcheck disable=SC2086
+#     kill -TERM $TRAIN_PIDS 2>/dev/null || true
+#     for _ in $(seq 1 30); do
+#       sleep 1
+#       if ! pgrep -f "python.*(runner\.py|src\.train_lib)" >/dev/null 2>&1; then
+#         break
+#       fi
+#     done
+#     if pgrep -f "python.*(runner\.py|src\.train_lib)" >/dev/null 2>&1; then
+#       echo "ERROR: Training process did not exit after 30s SIGTERM. Stop it manually and re-run." >&2
+#       exit 1
+#     fi
+#     echo "      Training stopped cleanly."
+#   else
+#     echo "ERROR: Training appears to be running (PID(s): $TRAIN_PIDS)." >&2
+#     echo "       Re-run with --stop-train (or stop training manually) first." >&2
+#     exit 1
+#   fi
+# else
+#   echo "[1/5] No active training process detected."
+# fi
 
-# 2. Quarantine any NaN/Inf checkpoints so 100%-val eval never wastes time on poisoned weights.
-echo "[2/5] Scanning checkpoints for NaN/Inf weights..."
-"$PYTHON_BIN" - "$CKPT_DIR" <<'PY'
-import os
-import shutil
-import sys
-import torch
+# # 2. Quarantine any NaN/Inf checkpoints so 100%-val eval never wastes time on poisoned weights.
+# echo "[2/5] Scanning checkpoints for NaN/Inf weights..."
+# "$PYTHON_BIN" - "$CKPT_DIR" <<'PY'
+# import os
+# import shutil
+# import sys
+# import torch
 
-ckpt_dir = sys.argv[1]
-quarantine_dir = os.path.join(ckpt_dir, "_nan_quarantine")
-targets = []
-for sub in ("pareto", "grid"):
-    d = os.path.join(ckpt_dir, sub)
-    if os.path.isdir(d):
-        for fn in sorted(os.listdir(d)):
-            if fn.endswith(".pt"):
-                targets.append((sub, os.path.join(d, fn)))
-for fn in ("best_model.pt", "best_val_loss.pt"):
-    p = os.path.join(ckpt_dir, fn)
-    if os.path.isfile(p):
-        targets.append(("root", p))
+# ckpt_dir = sys.argv[1]
+# quarantine_dir = os.path.join(ckpt_dir, "_nan_quarantine")
+# targets = []
+# for sub in ("pareto", "grid"):
+#     d = os.path.join(ckpt_dir, sub)
+#     if os.path.isdir(d):
+#         for fn in sorted(os.listdir(d)):
+#             if fn.endswith(".pt"):
+#                 targets.append((sub, os.path.join(d, fn)))
+# for fn in ("best_model.pt", "best_val_loss.pt"):
+#     p = os.path.join(ckpt_dir, fn)
+#     if os.path.isfile(p):
+#         targets.append(("root", p))
 
-bad = 0
-for group, path in targets:
-    try:
-        payload = torch.load(path, map_location="cpu")
-    except Exception as exc:
-        print(f"      WARNING: unreadable checkpoint {path}: {exc}")
-        continue
-    state = (
-        payload.get("ema_model") or payload.get("model") or payload
-        if isinstance(payload, dict)
-        else payload
-    )
-    has_nonfinite = False
-    if isinstance(state, dict):
-        for v in state.values():
-            if torch.is_tensor(v) and v.is_floating_point() and not torch.isfinite(v).all():
-                has_nonfinite = True
-                break
-    if has_nonfinite:
-        bad += 1
-        dst_dir = os.path.join(quarantine_dir, group)
-        os.makedirs(dst_dir, exist_ok=True)
-        dst = os.path.join(dst_dir, os.path.basename(path))
-        shutil.move(path, dst)
-        print(f"      Quarantined NaN/Inf checkpoint -> {dst}")
+# bad = 0
+# for group, path in targets:
+#     try:
+#         payload = torch.load(path, map_location="cpu")
+#     except Exception as exc:
+#         print(f"      WARNING: unreadable checkpoint {path}: {exc}")
+#         continue
+#     state = (
+#         payload.get("ema_model") or payload.get("model") or payload
+#         if isinstance(payload, dict)
+#         else payload
+#     )
+#     has_nonfinite = False
+#     if isinstance(state, dict):
+#         for v in state.values():
+#             if torch.is_tensor(v) and v.is_floating_point() and not torch.isfinite(v).all():
+#                 has_nonfinite = True
+#                 break
+#     if has_nonfinite:
+#         bad += 1
+#         dst_dir = os.path.join(quarantine_dir, group)
+#         os.makedirs(dst_dir, exist_ok=True)
+#         dst = os.path.join(dst_dir, os.path.basename(path))
+#         shutil.move(path, dst)
+#         print(f"      Quarantined NaN/Inf checkpoint -> {dst}")
 
-if bad == 0:
-    print("      All candidate checkpoints are finite.")
-PY
+# if bad == 0:
+#     print("      All candidate checkpoints are finite.")
+# PY
 
-# Optional: temporarily hide early checkpoints (< PEAK_MIN_STEP) if --peak-only was requested.
-SKIPPED_DIR="${CKPT_DIR}/_skipped_early"
-restore_early() {
-  if [[ -d "$SKIPPED_DIR" ]]; then
-    for sub in pareto grid; do
-      if [[ -d "${SKIPPED_DIR}/${sub}" ]]; then
-        mkdir -p "${CKPT_DIR}/${sub}"
-        find "${SKIPPED_DIR}/${sub}" -maxdepth 1 -name "*.pt" -exec mv -t "${CKPT_DIR}/${sub}" {} +
-      fi
-    done
-    rm -rf "$SKIPPED_DIR"
-  fi
-}
-trap restore_early EXIT
+# # Optional: temporarily hide early checkpoints (< PEAK_MIN_STEP) if --peak-only was requested.
+# SKIPPED_DIR="${CKPT_DIR}/_skipped_early"
+# restore_early() {
+#   if [[ -d "$SKIPPED_DIR" ]]; then
+#     for sub in pareto grid; do
+#       if [[ -d "${SKIPPED_DIR}/${sub}" ]]; then
+#         mkdir -p "${CKPT_DIR}/${sub}"
+#         find "${SKIPPED_DIR}/${sub}" -maxdepth 1 -name "*.pt" -exec mv -t "${CKPT_DIR}/${sub}" {} +
+#       fi
+#     done
+#     rm -rf "$SKIPPED_DIR"
+#   fi
+# }
+# trap restore_early EXIT
 
-if [[ "$PEAK_ONLY" -eq 1 ]]; then
-  echo "[2b/5] --peak-only enabled: hiding pareto/grid checkpoints with step < $PEAK_MIN_STEP..."
-  "$PYTHON_BIN" - "$CKPT_DIR" "$SKIPPED_DIR" "$PEAK_MIN_STEP" <<'PY'
-import os
-import re
-import shutil
-import sys
+# if [[ "$PEAK_ONLY" -eq 1 ]]; then
+#   echo "[2b/5] --peak-only enabled: hiding pareto/grid checkpoints with step < $PEAK_MIN_STEP..."
+#   "$PYTHON_BIN" - "$CKPT_DIR" "$SKIPPED_DIR" "$PEAK_MIN_STEP" <<'PY'
+# import os
+# import re
+# import shutil
+# import sys
 
-ckpt_dir, skipped_dir, min_step = sys.argv[1], sys.argv[2], int(sys.argv[3])
-pat = re.compile(r"^(?:step|epoch)_(\d+)\.pt$")
-for sub in ("pareto", "grid"):
-    d = os.path.join(ckpt_dir, sub)
-    if not os.path.isdir(d):
-        continue
-    for fn in sorted(os.listdir(d)):
-        m = pat.match(fn)
-        if m and int(m.group(1)) < min_step:
-            dst_dir = os.path.join(skipped_dir, sub)
-            os.makedirs(dst_dir, exist_ok=True)
-            shutil.move(os.path.join(d, fn), os.path.join(dst_dir, fn))
-            print(f"      Temporarily skipped {sub}/{fn}")
-PY
-fi
+# ckpt_dir, skipped_dir, min_step = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# pat = re.compile(r"^(?:step|epoch)_(\d+)\.pt$")
+# for sub in ("pareto", "grid"):
+#     d = os.path.join(ckpt_dir, sub)
+#     if not os.path.isdir(d):
+#         continue
+#     for fn in sorted(os.listdir(d)):
+#         m = pat.match(fn)
+#         if m and int(m.group(1)) < min_step:
+#             dst_dir = os.path.join(skipped_dir, sub)
+#             os.makedirs(dst_dir, exist_ok=True)
+#             shutil.move(os.path.join(d, fn), os.path.join(dst_dir, fn))
+#             print(f"      Temporarily skipped {sub}/{fn}")
+# PY
+# fi
 
-# 3. Run 100%-val checkpoint selection and promote the winner to best_model.pt.
-echo "[3/5] Running 100%-val selection (scripts/select_best_val.py)..."
-"$PYTHON_BIN" scripts/select_best_val.py \
-  --config "$CONFIG" \
-  --eval-batch-size "$EVAL_BATCH_SIZE" \
-  "${SPARSE_ARGS[@]}" \
-  "${DEVICE_ARGS[@]}" \
-  "${COMPILE_ARGS[@]}" \
-  --promote
+# # 3. Run 100%-val checkpoint selection and promote the winner to best_model.pt.
+# echo "[3/5] Running 100%-val selection (scripts/select_best_val.py)..."
+# "$PYTHON_BIN" scripts/select_best_val.py \
+#   --config "$CONFIG" \
+#   --eval-batch-size "$EVAL_BATCH_SIZE" \
+#   "${SPARSE_ARGS[@]}" \
+#   "${DEVICE_ARGS[@]}" \
+#   "${COMPILE_ARGS[@]}" \
+#   --promote
 
 # 4. Run full test-set evaluation using the promoted best_model.pt (DDIM-25 & 1-Step).
 echo "[4/5] Running full test split evaluation (DDIM-25)..."

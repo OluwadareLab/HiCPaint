@@ -16,6 +16,8 @@ from tqdm import tqdm
 from src.configs import DEFAULT_CONFIG_PATH, config_to_train_defaults, load_config
 from src.data_loader.load_data import MASK_PLACEMENTS, CustomDataset
 from src.metric import (
+    MetricAccumulator,
+    SharedMetricExtractor,
     ValImageMetrics,
     balanced_pick,
     balanced_score,
@@ -325,9 +327,9 @@ def _evaluate_by_group(
     """Compute per-``(dataset, chromosome)`` 100%-val breakdown for the winning model."""
     by_group = group_indices_by_dataset_chromosome(val_paths)
     val_keys = [_labels_from_path(p) for p in val_paths]
-    group_meters = {key: ValImageMetrics().to(device) for key in by_group}
-    for meter in group_meters.values():
-        meter.reset()
+    extractor = SharedMetricExtractor().to(device)
+    extractor.eval()
+    group_meters = {key: MetricAccumulator() for key in by_group}
     group_counts = {key: 0 for key in by_group}
 
     offset = 0
@@ -365,11 +367,12 @@ def _evaluate_by_group(
                     generator=gen,
                 ).float()
 
+        feats = extractor.extract(pred, gt, mask)
         keys = val_keys[offset : offset + b]
         for key in set(keys):
-            sel = torch.tensor([k == key for k in keys], device=device, dtype=torch.bool)
-            group_meters[key].update(pred[sel], gt[sel], mask[sel])
-            group_counts[key] += int(sel.sum().item())
+            pos_list = [i for i, k in enumerate(keys) if k == key]
+            group_meters[key].update(feats, indices=pos_list)
+            group_counts[key] += len(pos_list)
         offset += b
 
     return [

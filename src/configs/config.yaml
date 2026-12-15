@@ -136,5 +136,5 @@ inference:
   num_samples: 0
   t: -1                   # one-step infer/viz timestep; <0 → T-1
   save_npy: false
-  viz_per_chromosome: 2
+  viz_per_chromosome: 1
   viz_name: inference_grid.png

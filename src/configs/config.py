@@ -138,7 +138,7 @@ class InferenceConfig:
     t: int = -1
     sample_steps: int = 1
     save_npy: bool = False
-    viz_per_chromosome: int = 2
+    viz_per_chromosome: int = 1
     viz_name: str = "inference_grid.png"
 
 

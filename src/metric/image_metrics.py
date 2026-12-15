@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
+from torchmetrics.functional.image.psnr import _psnr_compute, _psnr_update
+from torchmetrics.functional.image.ssim import _ssim_update
 from torchmetrics.image import PeakSignalNoiseRatio, StructuralSimilarityIndexMeasure
-from torchmetrics.image.fid import FrechetInceptionDistance
+from torchmetrics.image.fid import FrechetInceptionDistance, _compute_fid
 
 from src.loss.losses import extract_hole_bboxes
 
@@ -284,3 +287,191 @@ class ValImageMetrics(nn.Module):
         except Exception:
             out["fid_masked"] = float("nan")
         return out
+
+
+@dataclass
+class BatchMetricFeatures:
+    """Per-sample CPU metric features extracted from one batch."""
+
+    sse: torch.Tensor
+    n_obs: torch.Tensor
+    ssim: torch.Tensor
+    real_feats: torch.Tensor
+    fake_feats: torch.Tensor
+    hicrep: List[float]
+
+
+class SharedMetricExtractor(nn.Module):
+    """Runs InceptionV3 and per-sample PSNR/SSIM/HiCRep once per batch on device."""
+
+    def __init__(
+        self, data_range: float = 1.0, hicrep_resol: int = 10000, hicrep_h: int = 1
+    ):
+        super().__init__()
+        self.data_range = float(data_range)
+        self.hicrep_resol = int(hicrep_resol)
+        self.hicrep_h = int(hicrep_h)
+        # Keep only one InceptionV3 on GPU; stats live in CPU MetricAccumulators.
+        self._fid = FrechetInceptionDistance(
+            feature=2048, normalize=True, sync_on_compute=False
+        )
+        self.register_buffer("_data_range_t", torch.tensor(float(data_range)))
+
+    @torch.no_grad()
+    def extract(
+        self, pred: torch.Tensor, gt: torch.Tensor, mask: torch.Tensor
+    ) -> BatchMetricFeatures:
+        pred = pred.clamp(0.0, 1.0)
+        gt = gt.clamp(0.0, 1.0)
+        pred_hole, gt_hole = _crop_hole(pred, gt, mask)
+        b = int(pred_hole.shape[0])
+
+        sse, n_obs = _psnr_update(pred_hole, gt_hole, dim=(1, 2, 3))
+        ssim_vals = _ssim_update(pred_hole, gt_hole, data_range=self.data_range)
+        if ssim_vals.ndim == 0:
+            ssim_vals = ssim_vals.unsqueeze(0)
+
+        real_u8 = (_to_rgb01(gt_hole) * 255).byte()
+        fake_u8 = (_to_rgb01(pred_hole) * 255).byte()
+        real_feats = self._fid.inception(real_u8).double()
+        fake_feats = self._fid.inception(fake_u8).double()
+        if real_feats.dim() == 1:
+            real_feats = real_feats.unsqueeze(0)
+            fake_feats = fake_feats.unsqueeze(0)
+
+        if pred_hole.shape[-2] > 1 and pred_hole.shape[-1] > 1:
+            hicrep = compute_hicrep_scc_batch(
+                pred_hole[:, 0], gt_hole[:, 0], resol=self.hicrep_resol, h=self.hicrep_h
+            )
+        else:
+            hicrep = [float("nan")] * b
+
+        return BatchMetricFeatures(
+            sse=sse.detach().to(device="cpu", dtype=torch.float64),
+            n_obs=n_obs.detach().to(device="cpu", dtype=torch.int64),
+            ssim=ssim_vals.detach().to(device="cpu", dtype=torch.float64),
+            real_feats=real_feats.detach().cpu(),
+            fake_feats=fake_feats.detach().cpu(),
+            hicrep=hicrep,
+        )
+
+
+class MetricAccumulator:
+    """Lightweight CPU accumulator for pooled PSNR/SSIM/FID/HiCRep."""
+
+    def __init__(self, data_range: float = 1.0, feat_dim: int = 2048):
+        self.data_range = float(data_range)
+        self.feat_dim = int(feat_dim)
+        self._sse_sum = torch.tensor(0.0, dtype=torch.float64)
+        self._n_obs_sum = torch.tensor(0, dtype=torch.int64)
+        self._ssim_sum = 0.0
+        self._count = 0
+        self._hicrep: List[float] = []
+        self._real_sum = torch.zeros(self.feat_dim, dtype=torch.float64)
+        self._real_cov_sum = torch.zeros(
+            (self.feat_dim, self.feat_dim), dtype=torch.float64
+        )
+        self._fake_sum = torch.zeros(self.feat_dim, dtype=torch.float64)
+        self._fake_cov_sum = torch.zeros(
+            (self.feat_dim, self.feat_dim), dtype=torch.float64
+        )
+        self._fid_count = 0
+
+    @property
+    def count(self) -> int:
+        return self._count
+
+    def reset(self) -> None:
+        self._sse_sum.zero_()
+        self._n_obs_sum.zero_()
+        self._ssim_sum = 0.0
+        self._count = 0
+        self._hicrep.clear()
+        self._real_sum.zero_()
+        self._real_cov_sum.zero_()
+        self._fake_sum.zero_()
+        self._fake_cov_sum.zero_()
+        self._fid_count = 0
+
+    def update(
+        self, feats: BatchMetricFeatures, indices: Optional[Sequence[int]] = None
+    ) -> None:
+        if indices is None:
+            sse, n_obs, ssim = feats.sse, feats.n_obs, feats.ssim
+            rf, ff = feats.real_feats, feats.fake_feats
+            hic = feats.hicrep
+        else:
+            if len(indices) == 0:
+                return
+            idx = torch.as_tensor(indices, dtype=torch.long)
+            sse, n_obs, ssim = feats.sse[idx], feats.n_obs[idx], feats.ssim[idx]
+            rf, ff = feats.real_feats[idx], feats.fake_feats[idx]
+            hic = [feats.hicrep[int(i)] for i in indices]
+
+        n = int(sse.shape[0])
+        if n == 0:
+            return
+        self._sse_sum += sse.sum()
+        self._n_obs_sum += n_obs.sum()
+        self._ssim_sum += float(ssim.sum().item())
+        self._count += n
+        self._hicrep.extend(hic)
+        self._real_sum += rf.sum(dim=0)
+        self._real_cov_sum += rf.t().mm(rf)
+        self._fake_sum += ff.sum(dim=0)
+        self._fake_cov_sum += ff.t().mm(ff)
+        self._fid_count += n
+
+    def merge(self, other: "MetricAccumulator") -> None:
+        """Pool sufficient statistics from a child accumulator in O(1)."""
+        if other._count == 0:
+            return
+        self._sse_sum += other._sse_sum
+        self._n_obs_sum += other._n_obs_sum
+        self._ssim_sum += other._ssim_sum
+        self._count += other._count
+        self._hicrep.extend(other._hicrep)
+        self._real_sum += other._real_sum
+        self._real_cov_sum += other._real_cov_sum
+        self._fake_sum += other._fake_sum
+        self._fake_cov_sum += other._fake_cov_sum
+        self._fid_count += other._fid_count
+
+    def compute(self) -> Dict[str, float]:
+        if self._count == 0 or int(self._n_obs_sum.item()) == 0:
+            return {
+                "psnr_masked": float("nan"),
+                "ssim_masked": float("nan"),
+                "fid_masked": float("nan"),
+                "hicrep_masked": float("nan"),
+            }
+        psnr = float(
+            _psnr_compute(
+                self._sse_sum,
+                self._n_obs_sum,
+                torch.tensor(self.data_range, dtype=torch.float64),
+            ).item()
+        )
+        ssim = float(self._ssim_sum / self._count)
+        hicrep = _nanmean(self._hicrep)
+        fid = float("nan")
+        if self._fid_count >= 2:
+            try:
+                n = float(self._fid_count)
+                mean_r = (self._real_sum / n).unsqueeze(0)
+                mean_f = (self._fake_sum / n).unsqueeze(0)
+                cov_r = (self._real_cov_sum - n * mean_r.t().mm(mean_r)) / (n - 1.0)
+                cov_f = (self._fake_cov_sum - n * mean_f.t().mm(mean_f)) / (n - 1.0)
+                fid = float(
+                    _compute_fid(
+                        mean_r.squeeze(0), cov_r, mean_f.squeeze(0), cov_f
+                    ).item()
+                )
+            except Exception:
+                fid = float("nan")
+        return {
+            "psnr_masked": psnr,
+            "ssim_masked": ssim,
+            "fid_masked": fid,
+            "hicrep_masked": hicrep,
+        }
