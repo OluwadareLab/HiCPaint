@@ -19,7 +19,7 @@ class DiTBlock(nn.Module):
         num_heads: int,
         mlp_ratio: float = 4.0,
         attn_drop: float = 0.0,
-        proj_drop: float = 0.0,
+        proj_drop: float = 0.1,
     ):
         super().__init__()
         self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
@@ -71,7 +71,7 @@ class DiTCrossBlock(nn.Module):
         num_heads: int,
         mlp_ratio: float = 4.0,
         attn_drop: float = 0.0,
-        proj_drop: float = 0.0,
+        proj_drop: float = 0.1,
     ):
         super().__init__()
         self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)

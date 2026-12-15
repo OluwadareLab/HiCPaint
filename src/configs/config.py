@@ -35,7 +35,7 @@ class FileConfig:
 
 @dataclass
 class DataConfig:
-    batch_size: int = 48
+    batch_size: int = 64
     mask_size: int = 64
     mask_placement: str = "mixed"
     num_workers: int = 8
@@ -48,28 +48,30 @@ class DataConfig:
 
 @dataclass
 class TrainingConfig:
-    max_steps: int = 146000
+    grad_accum_steps: int = 2
+    max_steps: int = 100000
     early_eval_step: int = 0
-    val_loss_every: int = 2500
+    val_loss_every: int = 1000
     val_sample_every: int = 0
     eval_batch_size: int = 128
-    val_loss_samples: int = 256
+    val_loss_samples: int = 1000
     val_loss_timesteps: int = 3
-    val_sample_count: int = 256
+    val_sample_count: int = 1000
     val_bench_fraction: float = 0.25
-    val_bench_ddim_samples: int = 256
+    val_bench_ddim_samples: int = 1000
     val_sample_steps: int = 25
     val_grid_every: int = 10000
-    save_every: int = 2500
+    save_every: int = 1000
     eval_every: Optional[int] = None
     log_every: int = 50
-    lr: float = 1.2e-4
+    lr: float = 2.0e-4
     min_lr: float = 1.0e-6
     weight_decay: float = 0.02
-    warmup_steps: int = 2500
+    warmup_steps: int = 3000
     grad_clip: float = 1.0
-    patience: int = 0
-    early_stop_min_delta: float = 0.005
+    patience: int = 8
+    early_stop_min_steps: int = 15000
+    early_stop_min_delta: float = 1.0e-4
     ema_decay: float = 0.9995
     use_amp: bool = True
     use_compile: bool = True
@@ -89,8 +91,6 @@ class TrainingConfig:
     adv_weight: float = 0.05
     adv_mse_threshold: float = 0.4
     adv_t_max_frac: float = 1.0
-    adaptive_adv: bool = False
-    adv_lambda_max: float = 20.0
     fm_weight: float = 0.0
     d_lr: float = 1.0e-4
     adv_real_label: float = 0.9
@@ -102,12 +102,17 @@ class TrainingConfig:
     ssim_t_max_frac: float = 1.0
     x0_l1_weight: float = 0.0
     x0_l1_t_max_frac: float = 0.3
-    best_selection: str = "balanced"
-    best_min_step: int = 2500
-    best_hicrep_weight: float = 4.0
-    best_ssim_weight: float = 3.0
-    best_fid_weight: float = 2.0
-    best_psnr_weight: float = 1.0
+    best_selection: str = "optimal"
+    best_min_step: int = 0
+    select_top_k: int = 5
+    best_hicrep_weight: float = 0.25
+    best_ssim_weight: float = 0.25
+    best_psnr_weight: float = 0.25
+    best_fid_weight: float = 0.25
+    best_hicrep_scale: float = 1.0
+    best_ssim_scale: float = 1.0
+    best_psnr_scale: float = 40.0
+    best_fid_scale: float = 400.0
 
 
 @dataclass
@@ -117,7 +122,7 @@ class ModelConfig:
     hidden_size: int = 512
     depth: int = 4
     num_heads: int = 8
-    dropout: float = 0.05
+    dropout: float = 0.1
     structure_depth: int = 2
     ffc_blocks: int = 4
     ffc_ratio_global: float = 0.5
@@ -254,6 +259,7 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "val_metrics_csv": cfg.file.val_metrics,
         "loss_plot": cfg.file.train_val_loss_plot,
         "num_visualization_samples": cfg.file.num_visualization_samples,
+        "grad_accum_steps": cfg.training.grad_accum_steps,
         "max_steps": cfg.training.max_steps,
         "early_eval_step": cfg.training.early_eval_step,
         "val_loss_every": (
@@ -278,6 +284,7 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "warmup_steps": cfg.training.warmup_steps,
         "grad_clip": cfg.training.grad_clip,
         "patience": cfg.training.patience,
+        "early_stop_min_steps": cfg.training.early_stop_min_steps,
         "early_stop_min_delta": cfg.training.early_stop_min_delta,
         "save_every": cfg.training.save_every,
         "ema_decay": cfg.training.ema_decay,
@@ -299,8 +306,6 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "adv_weight": cfg.training.adv_weight,
         "adv_mse_threshold": cfg.training.adv_mse_threshold,
         "adv_t_max_frac": cfg.training.adv_t_max_frac,
-        "adaptive_adv": cfg.training.adaptive_adv,
-        "adv_lambda_max": cfg.training.adv_lambda_max,
         "fm_weight": cfg.training.fm_weight,
         "d_lr": cfg.training.d_lr,
         "adv_real_label": cfg.training.adv_real_label,
@@ -314,10 +319,15 @@ def config_to_train_defaults(cfg: Config) -> Dict[str, Any]:
         "x0_l1_t_max_frac": cfg.training.x0_l1_t_max_frac,
         "best_selection": cfg.training.best_selection,
         "best_min_step": cfg.training.best_min_step,
+        "select_top_k": cfg.training.select_top_k,
         "best_hicrep_weight": cfg.training.best_hicrep_weight,
         "best_psnr_weight": cfg.training.best_psnr_weight,
         "best_ssim_weight": cfg.training.best_ssim_weight,
         "best_fid_weight": cfg.training.best_fid_weight,
+        "best_hicrep_scale": cfg.training.best_hicrep_scale,
+        "best_ssim_scale": cfg.training.best_ssim_scale,
+        "best_psnr_scale": cfg.training.best_psnr_scale,
+        "best_fid_scale": cfg.training.best_fid_scale,
         "num_timesteps": cfg.model.num_timesteps,
         "image_size": cfg.model.image_size,
         "mask_size": cfg.data.mask_size,
@@ -377,6 +387,7 @@ def config_to_test_defaults(cfg: Config) -> Dict[str, Any]:
         "out_folder_name": cfg.dir.out_folder_name,
         "device": cfg.device,
         "batch_size": cfg.inference.batch_size,
+        "num_workers": cfg.data.num_workers,
         "num_samples": cfg.inference.num_samples,
         "seed": cfg.data.seed,
         "mask_size": cfg.data.mask_size,
@@ -385,6 +396,7 @@ def config_to_test_defaults(cfg: Config) -> Dict[str, Any]:
         "max_zero_frac": cfg.data.max_zero_frac,
         "cache_features": cfg.data.cache_features,
         "cache_dir": cfg.data.cache_dir,
+        "use_compile": cfg.training.use_compile,
         "image_size": cfg.model.image_size,
         "patch_size": cfg.model.patch_size,
         "hidden_size": cfg.model.hidden_size,

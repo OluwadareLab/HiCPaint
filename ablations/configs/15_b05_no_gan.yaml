@@ -70,8 +70,6 @@ training:
   adv_weight: 0.0
   adv_mse_threshold: 0.4
   adv_t_max_frac: 0.4
-  adaptive_adv: true
-  adv_lambda_max: 20.0
   fm_weight: 0.0
   d_lr: 0.0001
   adv_real_label: 0.9

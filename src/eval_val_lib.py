@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import shutil
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch.utils.data import DataLoader
@@ -17,59 +16,53 @@ from src.configs import DEFAULT_CONFIG_PATH, config_to_train_defaults, load_conf
 from src.data_loader.load_data import MASK_PLACEMENTS, CustomDataset
 from src.metric import (
     ValImageMetrics,
-    balanced_pick,
+    masked_composite_breakdown,
     masked_selection_score,
 )
 from src.model import DiffusionTransformer
-from src.test_lib import _labels_from_path, group_indices_by_dataset_chromosome
-from src.train_lib import (
-    _amp_dtype,
-    _autocast,
-    _make_dataloader,
-    _prepare_batch,
-    stratified_subset_indices,
+from src.train_lib import _amp_dtype, _autocast
+from src.utils import (
+    DiffusionSchedule,
+    append_csv_row,
+    compile_dit_stages as _compile_dit_stages,
+    enable_fast_cuda as _enable_fast_cuda,
+    make_dataloader as _make_dataloader,
+    prepare_batch as _prepare_batch,
+    resolve_device as _resolve_device,
+    write_log,
 )
-from src.utils import DiffusionSchedule, append_csv_row, write_log
 
 RANKING_FIELDS = [
     "step",
     "source",
     "selected",
+    "proxy_score",
     "full_hicrep",
     "full_ssim",
-    "full_fid",
     "full_psnr",
+    "full_fid",
     "full_score",
-    "unseen_hicrep",
-    "unseen_ssim",
-    "unseen_fid",
-    "unseen_psnr",
-    "proxy_hicrep",
-    "proxy_ssim",
-    "proxy_fid",
-    "proxy_psnr",
+    "hicrep_norm",
+    "ssim_norm",
+    "psnr_norm",
+    "fid_norm",
+    "hicrep_contrib",
+    "ssim_contrib",
+    "psnr_contrib",
+    "fid_contrib",
     "eval_time_s",
     "checkpoint",
-]
-
-GROUP_FIELDS = [
-    "dataset",
-    "chromosome",
-    "n",
-    "hicrep",
-    "ssim",
-    "fid",
-    "psnr",
 ]
 
 
 @dataclass
 class CandidateCkpt:
-    """Candidate checkpoint queued for 100%-validation evaluation."""
+    """Candidate checkpoint queued for full-validation selection."""
 
     step: int
     source: str
     path: str
+    proxy_score: float = float("-inf")
 
 
 def _parse_step_from_ckpt(path: str, payload: object) -> int:
@@ -91,10 +84,67 @@ def _parse_step_from_ckpt(path: str, payload: object) -> int:
     return -1
 
 
-def discover_candidates(checkpoint_dir: str) -> List[CandidateCkpt]:
-    """Collect unique-step EMA candidates from ``pareto/``, ``grid/``, and best files."""
+def _score_ckpt_payload(
+    payload: object,
+    *,
+    w_hicrep: float = 0.25,
+    w_ssim: float = 0.25,
+    w_psnr: float = 0.25,
+    w_fid: float = 0.25,
+    hicrep_scale: float = 1.0,
+    ssim_scale: float = 1.0,
+    psnr_scale: float = 40.0,
+    fid_scale: float = 400.0,
+) -> float:
+    """Compute mask-region composite score from checkpoint metadata, if finite."""
+    if not isinstance(payload, dict):
+        return float("-inf")
+    metrics = {
+        "hicrep_masked": payload.get("hicrep_masked", float("nan")),
+        "ssim_masked": payload.get("ssim_masked", float("nan")),
+        "psnr_masked": payload.get("psnr_masked", float("nan")),
+        "fid_masked": payload.get("fid_masked", float("nan")),
+    }
+    score = masked_selection_score(
+        metrics,
+        w_hicrep=w_hicrep,
+        w_ssim=w_ssim,
+        w_psnr=w_psnr,
+        w_fid=w_fid,
+        hicrep_scale=hicrep_scale,
+        ssim_scale=ssim_scale,
+        psnr_scale=psnr_scale,
+        fid_scale=fid_scale,
+    )
+    if math.isfinite(score):
+        return float(score)
+    fallback = payload.get("best_score", float("nan"))
+    try:
+        fb_val = float(fallback)
+    except (TypeError, ValueError):
+        return float("-inf")
+    return fb_val if math.isfinite(fb_val) else float("-inf")
+
+
+def discover_candidates(
+    checkpoint_dir: str,
+    *,
+    w_hicrep: float = 0.25,
+    w_ssim: float = 0.25,
+    w_psnr: float = 0.25,
+    w_fid: float = 0.25,
+    hicrep_scale: float = 1.0,
+    ssim_scale: float = 1.0,
+    psnr_scale: float = 40.0,
+    fid_scale: float = 400.0,
+) -> List[CandidateCkpt]:
+    """Collect unique-step EMA candidates from ``candidates/``, ``pareto/``, ``grid/``, and best files."""
     raw_entries: List[Tuple[str, str]] = []
-    for folder, tag in (("pareto", "pareto"), ("grid", "grid")):
+    for folder, tag in (
+        ("candidates", "candidate"),
+        ("pareto", "pareto"),
+        ("grid", "grid"),
+    ):
         sub = os.path.join(checkpoint_dir, folder)
         if os.path.isdir(sub):
             for fname in sorted(os.listdir(sub)):
@@ -115,24 +165,58 @@ def discover_candidates(checkpoint_dir: str) -> List[CandidateCkpt]:
         except Exception:
             continue
         step = _parse_step_from_ckpt(fpath, payload)
+        proxy_score = _score_ckpt_payload(
+            payload,
+            w_hicrep=w_hicrep,
+            w_ssim=w_ssim,
+            w_psnr=w_psnr,
+            w_fid=w_fid,
+            hicrep_scale=hicrep_scale,
+            ssim_scale=ssim_scale,
+            psnr_scale=psnr_scale,
+            fid_scale=fid_scale,
+        )
         key = (step, "" if step >= 0 else os.path.abspath(fpath))
         if key not in by_key:
-            by_key[key] = CandidateCkpt(step=step, source=tag, path=fpath)
+            by_key[key] = CandidateCkpt(
+                step=step, source=tag, path=fpath, proxy_score=proxy_score
+            )
         else:
             existing = by_key[key]
             tags = existing.source.split("+")
             if tag not in tags:
                 existing.source = "+".join(tags + [tag])
+            if math.isfinite(proxy_score) and (
+                not math.isfinite(existing.proxy_score) or proxy_score > existing.proxy_score
+            ):
+                existing.proxy_score = proxy_score
     return sorted(by_key.values(), key=lambda c: (c.step < 0, c.step, c.path))
 
 
-def _load_model_weights(
-    args: argparse.Namespace,
-    ckpt_path: str,
-    device: torch.device,
-) -> DiffusionTransformer:
-    """Instantiate DiT from ``args`` and load EMA (or model) weights from ``ckpt_path``."""
-    payload = torch.load(ckpt_path, map_location=device)
+def select_top_candidates(
+    candidates: Sequence[CandidateCkpt],
+    top_k: int,
+) -> Tuple[List[CandidateCkpt], List[CandidateCkpt]]:
+    """Rank candidates by mask-region composite score and keep only the top ``top_k``.
+
+    Returns ``(selected, skipped)``.
+    """
+    k = max(1, int(top_k))
+    ranked = sorted(
+        candidates,
+        key=lambda c: (
+            math.isfinite(c.proxy_score),
+            c.proxy_score if math.isfinite(c.proxy_score) else float("-inf"),
+            c.step,
+        ),
+        reverse=True,
+    )
+    return list(ranked[:k]), list(ranked[k:])
+
+
+def _extract_ckpt_state(ckpt_path: str) -> Tuple[Dict[str, torch.Tensor], int]:
+    """Load EMA (or model) state dict on CPU and infer class-embedder row count."""
+    payload = torch.load(ckpt_path, map_location="cpu")
     if isinstance(payload, dict) and payload.get("ema_model") is not None:
         state = payload["ema_model"]
     elif isinstance(payload, dict) and "model" in payload:
@@ -141,6 +225,21 @@ def _load_model_weights(
         state = payload
     y_key = "y_embedder.embedding_table.weight"
     y_rows = int(state[y_key].shape[0]) if y_key in state else 1
+    filtered = {
+        k: v
+        for k, v in state.items()
+        if k not in ("pos_embed", "structure_pos_embed")
+    }
+    return filtered, y_rows
+
+
+def _build_eval_model(
+    args: argparse.Namespace,
+    y_rows: int,
+    device: torch.device,
+    use_compile: bool,
+) -> Tuple[DiffusionTransformer, bool]:
+    """Instantiate DiT on ``device`` and optionally compile heavy stages once."""
     model = DiffusionTransformer(
         img_size=args.image_size,
         patch_size=args.patch_size,
@@ -167,38 +266,24 @@ def _load_model_weights(
         use_ffc_skip=args.use_ffc_skip,
         use_diag_dist=args.use_diag_dist,
     ).to(device)
-    filtered = {
-        k: v
-        for k, v in state.items()
-        if k not in ("pos_embed", "structure_pos_embed")
-    }
+    model.eval()
+    compiled = False
+    if device.type == "cuda" and use_compile:
+        compiled = _compile_dit_stages(model)
+    return model, compiled
+
+
+def _load_model_weights(
+    args: argparse.Namespace,
+    ckpt_path: str,
+    device: torch.device,
+) -> DiffusionTransformer:
+    """Instantiate DiT from ``args`` and load EMA (or model) weights from ``ckpt_path``."""
+    filtered, y_rows = _extract_ckpt_state(ckpt_path)
+    model, _ = _build_eval_model(args, y_rows=y_rows, device=device, use_compile=False)
     model.load_state_dict(filtered, strict=False)
     model.eval()
     return model
-
-
-def _load_proxy_indices(
-    output_dir: str,
-    val_dataset: object,
-    n_proxy: int,
-    seed: int,
-) -> Set[int]:
-    """Load saved proxy indices or deterministically reconstruct the stratified subset."""
-    n_val = len(val_dataset)  # type: ignore[arg-type]
-    meta_path = os.path.join(output_dir, "val_proxy_indices.json")
-    if os.path.isfile(meta_path):
-        try:
-            with open(meta_path, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-            if int(meta.get("n_val", -1)) == n_val and meta.get("proxy_indices"):
-                return {int(i) for i in meta["proxy_indices"]}
-        except Exception:
-            pass
-    val_paths = getattr(val_dataset, "image_paths", None)
-    idx_list = stratified_subset_indices(
-        range(n_val), val_paths, min(int(n_proxy), n_val), [], seed=int(seed) + 19
-    )
-    return {int(i) for i in idx_list}
 
 
 @torch.inference_mode()
@@ -207,26 +292,18 @@ def _evaluate_candidate(
     loader: DataLoader,
     schedule: DiffusionSchedule,
     device: torch.device,
-    proxy_set: Set[int],
     full_meter: ValImageMetrics,
-    proxy_meter: ValImageMetrics,
-    unseen_meter: ValImageMetrics,
     num_sample_steps: int,
     prediction: str,
     infer_t: int,
     amp_dtype: Optional[torch.dtype],
     seed: int,
-) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
-    """Run one DDIM pass over 100% of ``val`` while splitting full / proxy / unseen meters."""
+) -> Dict[str, float]:
+    """Run one pass over 100% of ``val`` and return masked-region metrics."""
     full_meter.reset()
-    proxy_meter.reset()
-    unseen_meter.reset()
-    n_proxy_seen = 0
-    n_unseen_seen = 0
-    offset = 0
     gen = torch.Generator(device=device)
 
-    for batch_idx, batch in enumerate(tqdm(loader, desc="100% Val DDIM", leave=False)):
+    for batch_idx, batch in enumerate(tqdm(loader, desc="100% Val Eval", leave=False)):
         gt, mask, masked, structure = _prepare_batch(batch, device)
         gt = gt.float()
         mask = mask.float()
@@ -260,92 +337,8 @@ def _evaluate_candidate(
                 ).float()
 
         full_meter.update(pred, gt, mask)
-        in_proxy = torch.tensor(
-            [(offset + k) in proxy_set for k in range(b)],
-            device=device,
-            dtype=torch.bool,
-        )
-        if bool(in_proxy.any().item()):
-            proxy_meter.update(pred[in_proxy], gt[in_proxy], mask[in_proxy])
-            n_proxy_seen += int(in_proxy.sum().item())
-        in_unseen = ~in_proxy
-        if bool(in_unseen.any().item()):
-            unseen_meter.update(pred[in_unseen], gt[in_unseen], mask[in_unseen])
-            n_unseen_seen += int(in_unseen.sum().item())
-        offset += b
 
-    full_res = dict(full_meter.compute())
-    proxy_res = dict(proxy_meter.compute()) if n_proxy_seen > 0 else {}
-    unseen_res = dict(unseen_meter.compute()) if n_unseen_seen > 0 else {}
-    return full_res, proxy_res, unseen_res
-
-
-@torch.inference_mode()
-def _evaluate_by_group(
-    model: DiffusionTransformer,
-    loader: DataLoader,
-    val_paths: Sequence[str],
-    schedule: DiffusionSchedule,
-    device: torch.device,
-    num_sample_steps: int,
-    prediction: str,
-    infer_t: int,
-    amp_dtype: Optional[torch.dtype],
-    seed: int,
-) -> List[Tuple[str, str, int, Dict[str, float]]]:
-    """Compute per-``(dataset, chromosome)`` 100%-val breakdown for the winning model."""
-    by_group = group_indices_by_dataset_chromosome(val_paths)
-    group_meters = {key: ValImageMetrics().to(device) for key in by_group}
-    for meter in group_meters.values():
-        meter.reset()
-    group_counts = {key: 0 for key in by_group}
-
-    offset = 0
-    gen = torch.Generator(device=device)
-    for batch_idx, batch in enumerate(tqdm(loader, desc="Winner by group", leave=False)):
-        gt, mask, masked, structure = _prepare_batch(batch, device)
-        gt = gt.float()
-        mask = mask.float()
-        masked = masked.float()
-        b = gt.shape[0]
-        y = torch.zeros(b, dtype=torch.long, device=device)
-        gen.manual_seed(int(seed) + batch_idx * 1009)
-        with _autocast(device, amp_dtype):
-            if int(num_sample_steps) > 1:
-                pred = schedule.inpaint(
-                    model,
-                    mask,
-                    masked,
-                    y=y,
-                    num_steps=int(num_sample_steps),
-                    eta=0.0,
-                    prediction=prediction,
-                    structure=structure,
-                    generator=gen,
-                ).float()
-            else:
-                pred = schedule.inpaint_onestep(
-                    model,
-                    mask,
-                    masked,
-                    y=y,
-                    t_value=infer_t,
-                    prediction=prediction,
-                    structure=structure,
-                    generator=gen,
-                ).float()
-
-        keys = [_labels_from_path(val_paths[offset + k]) for k in range(b)]
-        for key in set(keys):
-            sel = torch.tensor([k == key for k in keys], device=device, dtype=torch.bool)
-            group_meters[key].update(pred[sel], gt[sel], mask[sel])
-            group_counts[key] += int(sel.sum().item())
-        offset += b
-
-    return [
-        (dataset, chrom, group_counts[(dataset, chrom)], dict(group_meters[(dataset, chrom)].compute()))
-        for dataset, chrom in by_group
-    ]
+    return dict(full_meter.compute())
 
 
 def _fmt4(val: float) -> str:
@@ -355,36 +348,22 @@ def _fmt4(val: float) -> str:
 def _pick_winner(
     rows: List[Dict[str, object]],
     args: argparse.Namespace,
-) -> Tuple[int, List[int]]:
-    """Select the winning candidate index on 100%-val metrics."""
-    sel_weights = {
-        "hicrep": float(args.best_hicrep_weight),
-        "ssim": float(args.best_ssim_weight),
-        "fid": float(args.best_fid_weight),
-        "psnr": float(args.best_psnr_weight),
-    }
-    if str(args.best_selection).strip().lower() == "balanced":
-        history = [
-            {
-                "step": idx,
-                "hicrep": float(r["full_hicrep_raw"]),
-                "ssim": float(r["full_ssim_raw"]),
-                "fid": float(r["full_fid_raw"]),
-                "psnr": float(r["full_psnr_raw"]),
-            }
-            for idx, r in enumerate(rows)
-        ]
-        # Filter by min_step only if at least one candidate meets it.
-        min_step = int(args.best_min_step)
-        eligible_idx = [i for i, r in enumerate(rows) if int(r["step"]) >= min_step]
-        sub_hist = [history[i] for i in eligible_idx] if eligible_idx else history
-        win_idx, _norm, front = balanced_pick(sub_hist, min_step=0, weights=sel_weights)
-        if win_idx is None:
-            win_idx = max(range(len(rows)), key=lambda i: float(rows[i]["full_score_raw"]))
-        return int(win_idx), [int(rows[i]["step"]) for i in front]
-
-    win_idx = max(range(len(rows)), key=lambda i: float(rows[i]["full_score_raw"]))
-    return int(win_idx), [int(rows[win_idx]["step"])]
+) -> int:
+    """Select the winning candidate index by mask-region composite score."""
+    min_step = int(getattr(args, "best_min_step", 0))
+    eligible = [i for i, r in enumerate(rows) if int(r["step"]) >= min_step]
+    pool = eligible if eligible else list(range(len(rows)))
+    finite_pool = [i for i in pool if math.isfinite(float(rows[i]["full_score_raw"]))]
+    candidates = finite_pool if finite_pool else pool
+    return max(
+        candidates,
+        key=lambda i: (
+            float(rows[i]["full_score_raw"])
+            if math.isfinite(float(rows[i]["full_score_raw"]))
+            else float("-inf"),
+            int(rows[i]["step"]),
+        ),
+    )
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -422,29 +401,25 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--image-size", type=int, default=d["image_size"])
     p.add_argument("--mask-size", type=int, default=d["mask_size"])
     p.add_argument("--mask-placement", choices=MASK_PLACEMENTS, default=d["mask_placement"])
-    p.add_argument(
-        "--max-zero-frac",
-        type=float,
-        default=d["max_zero_frac"],
-        help="Drop val maps with zero fraction > MAX_ZERO_FRAC (default 0.5; >= 1.0 disables).",
-    )
-    p.add_argument(
-        "--no-filter",
-        "--no-filter-sparse",
-        dest="max_zero_frac",
-        action="store_const",
-        const=1.0,
-        help="Disable sparsity filtering on val (keep all samples).",
-    )
     p.add_argument("--cache-features", action=argparse.BooleanOptionalAction, default=d["cache_features"])
     p.add_argument("--cache-dir", type=str, default=d["cache_dir"])
     p.add_argument("--use-amp", action=argparse.BooleanOptionalAction, default=d["use_amp"])
-    p.add_argument("--best-selection", type=str, default=d["best_selection"], choices=("balanced", "weighted"))
+    p.add_argument(
+        "--best-selection",
+        type=str,
+        default=d["best_selection"],
+        choices=("optimal", "composite", "weighted", "balanced"),
+    )
     p.add_argument("--best-min-step", type=int, default=d["best_min_step"])
+    p.add_argument("--top-k", type=int, default=d["select_top_k"])
     p.add_argument("--best-hicrep-weight", type=float, default=d["best_hicrep_weight"])
     p.add_argument("--best-ssim-weight", type=float, default=d["best_ssim_weight"])
-    p.add_argument("--best-fid-weight", type=float, default=d["best_fid_weight"])
     p.add_argument("--best-psnr-weight", type=float, default=d["best_psnr_weight"])
+    p.add_argument("--best-fid-weight", type=float, default=d["best_fid_weight"])
+    p.add_argument("--best-hicrep-scale", type=float, default=d["best_hicrep_scale"])
+    p.add_argument("--best-ssim-scale", type=float, default=d["best_ssim_scale"])
+    p.add_argument("--best-psnr-scale", type=float, default=d["best_psnr_scale"])
+    p.add_argument("--best-fid-scale", type=float, default=d["best_fid_scale"])
     p.add_argument("--patch-size", type=int, default=d["patch_size"])
     p.add_argument("--hidden-size", type=int, default=d["hidden_size"])
     p.add_argument("--depth", type=int, default=d["depth"])
@@ -480,7 +455,40 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=d["use_diag_dist"],
     )
+    p.add_argument(
+        "--max-zero-frac",
+        type=float,
+        default=d["max_zero_frac"],
+        help="Drop val maps with zero fraction > MAX_ZERO_FRAC (default 0.5; >= 1.0 disables).",
+    )
+    p.add_argument(
+        "--filter-sparse",
+        dest="max_zero_frac",
+        action="store_const",
+        const=0.5,
+        help="Enable sparsity filtering on val (drop maps with zero fraction > 0.5).",
+    )
+    p.add_argument(
+        "--no-filter",
+        "--no-filter-sparse",
+        dest="max_zero_frac",
+        action="store_const",
+        const=1.0,
+        help="Disable sparsity filtering on val (keep all samples).",
+    )
     p.add_argument("--learn-sigma", action=argparse.BooleanOptionalAction, default=d["learn_sigma"])
+    p.add_argument(
+        "--use-compile",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_compile"],
+        help="Enable torch.compile on DiT stages for faster CUDA evaluation.",
+    )
+    p.add_argument(
+        "--require-cuda",
+        action="store_true",
+        default=False,
+        help="Fail instead of falling back to CPU when CUDA is requested but unavailable.",
+    )
     p.add_argument(
         "--promote",
         action=argparse.BooleanOptionalAction,
@@ -495,20 +503,29 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parse_args(argv)
-    device = torch.device(
-        args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu"
-    )
+    device = _resolve_device(args.device, require_cuda=bool(args.require_cuda))
+    _enable_fast_cuda(device)
     amp_dtype = _amp_dtype(bool(args.use_amp), device)
     os.makedirs(args.output_dir, exist_ok=True)
     log_path = os.path.join(args.output_dir, "val_selection.log")
     ranking_csv = os.path.join(args.output_dir, "val_pareto_ranking.csv")
-    group_csv = os.path.join(args.output_dir, "val_best_by_group.csv")
 
-    candidates = discover_candidates(args.checkpoint_dir)
-    if not candidates:
+    all_candidates = discover_candidates(
+        args.checkpoint_dir,
+        w_hicrep=float(args.best_hicrep_weight),
+        w_ssim=float(args.best_ssim_weight),
+        w_psnr=float(args.best_psnr_weight),
+        w_fid=float(args.best_fid_weight),
+        hicrep_scale=float(args.best_hicrep_scale),
+        ssim_scale=float(args.best_ssim_scale),
+        psnr_scale=float(args.best_psnr_scale),
+        fid_scale=float(args.best_fid_scale),
+    )
+    if not all_candidates:
         raise FileNotFoundError(
-            f"No candidate checkpoints found in {args.checkpoint_dir} (pareto/, grid/, or best_*.pt)."
+            f"No candidate checkpoints found in {args.checkpoint_dir} (candidates/, pareto/, grid/, or best_*.pt)."
         )
+    candidates, skipped = select_top_candidates(all_candidates, top_k=int(args.top_k))
 
     cache_dir = (
         str(args.cache_dir or "").strip()
@@ -519,6 +536,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     max_zero_frac = float(args.max_zero_frac)
     if not (0.0 <= max_zero_frac <= 1.0):
         raise ValueError(f"max_zero_frac must be in [0, 1], got {max_zero_frac}")
+    sparse_desc = (
+        f"max_zero_frac={max_zero_frac:g}" if max_zero_frac < 1.0 else "sparse=all"
+    )
+
     val_ds = CustomDataset(record_file=args.val_records, img_dir=args.img_dir).get_dataset(
         mask_size=args.mask_size,
         mask_placement=args.mask_placement,
@@ -534,44 +555,56 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if n_val == 0:
         raise RuntimeError(f"Validation dataset is empty: {args.val_records}")
 
-    proxy_set = _load_proxy_indices(
-        args.output_dir, val_ds, n_proxy=int(args.val_sample_count), seed=int(args.seed)
-    )
     loader = _make_dataloader(
         dataset=val_ds,
         batch_size=min(int(args.eval_batch_size), n_val),
         shuffle=False,
         num_workers=min(int(args.num_workers), 4),
         drop_last=False,
+        pin_memory=(device.type == "cuda"),
     )
     schedule = DiffusionSchedule(num_timesteps=int(args.num_timesteps)).to(device)
     full_meter = ValImageMetrics().to(device)
-    proxy_meter = ValImageMetrics().to(device)
-    unseen_meter = ValImageMetrics().to(device)
 
-    sparse_desc = (
-        f"max_zero_frac={max_zero_frac:g}" if max_zero_frac < 1.0 else "sparse=all"
-    )
+    use_compile = bool(args.use_compile) and device.type == "cuda"
     write_log(
-        f"100% Val Selection | candidates={len(candidates)} | n_val={n_val} "
-        f"(proxy={len(proxy_set)}, unseen={n_val - len(proxy_set)}) | "
-        f"{sparse_desc} | DDIM-{args.val_sample_steps}",
+        f"100% Val Selection | device={device} compile={use_compile} | "
+        f"top_candidates={len(candidates)}/{len(all_candidates)} (skipped={len(skipped)}) | "
+        f"n_val={n_val} | {sparse_desc} | DDIM-{args.val_sample_steps}",
         log_path,
     )
+    for sk in skipped:
+        write_log(
+            f"  Skipped weaker candidate step={sk.step:<7} [{sk.source}] | "
+            f"proxy_score={_fmt4(sk.proxy_score)} | {sk.path}",
+            log_path,
+        )
+
+    cached_model: Optional[DiffusionTransformer] = None
+    cached_y_rows: Optional[int] = None
+
+    def _get_model_for_ckpt(ckpt_path: str) -> DiffusionTransformer:
+        nonlocal cached_model, cached_y_rows
+        state, y_rows = _extract_ckpt_state(ckpt_path)
+        if cached_model is None or cached_y_rows != y_rows:
+            cached_model, _ = _build_eval_model(
+                args, y_rows=y_rows, device=device, use_compile=use_compile
+            )
+            cached_y_rows = y_rows
+        cached_model.load_state_dict(state, strict=False)
+        cached_model.eval()
+        return cached_model
 
     rows: List[Dict[str, object]] = []
     for cand in candidates:
         t0 = time.perf_counter()
-        model = _load_model_weights(args, cand.path, device)
-        full_m, proxy_m, unseen_m = _evaluate_candidate(
+        model = _get_model_for_ckpt(cand.path)
+        full_m = _evaluate_candidate(
             model=model,
             loader=loader,
             schedule=schedule,
             device=device,
-            proxy_set=proxy_set,
             full_meter=full_meter,
-            proxy_meter=proxy_meter,
-            unseen_meter=unseen_meter,
             num_sample_steps=int(args.val_sample_steps),
             prediction=str(args.prediction).strip().lower(),
             infer_t=int(args.infer_t),
@@ -579,50 +612,55 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             seed=int(args.seed),
         )
         elapsed = time.perf_counter() - t0
-        del model
-        full_score = masked_selection_score(
+        bd = masked_composite_breakdown(
             full_m,
-            w_psnr=float(args.best_psnr_weight),
-            w_ssim=float(args.best_ssim_weight),
-            w_fid=float(args.best_fid_weight),
             w_hicrep=float(args.best_hicrep_weight),
+            w_ssim=float(args.best_ssim_weight),
+            w_psnr=float(args.best_psnr_weight),
+            w_fid=float(args.best_fid_weight),
+            hicrep_scale=float(args.best_hicrep_scale),
+            ssim_scale=float(args.best_ssim_scale),
+            psnr_scale=float(args.best_psnr_scale),
+            fid_scale=float(args.best_fid_scale),
+            allow_nonfinite_fid=(n_val < 2),
         )
+        full_score = bd.score
         rows.append(
             {
                 "step": cand.step,
                 "source": cand.source,
+                "selected": "0",
+                "proxy_score": _fmt4(cand.proxy_score),
+                "eval_time_s": f"{elapsed:.1f}",
                 "checkpoint": cand.path,
-                "eval_time_s": f"{elapsed:.2f}",
-                "full_hicrep_raw": full_m.get("hicrep_masked", float("nan")),
-                "full_ssim_raw": full_m.get("ssim_masked", float("nan")),
-                "full_fid_raw": full_m.get("fid_masked", float("nan")),
-                "full_psnr_raw": full_m.get("psnr_masked", float("nan")),
                 "full_score_raw": full_score,
                 "full_hicrep": _fmt4(full_m.get("hicrep_masked", float("nan"))),
                 "full_ssim": _fmt4(full_m.get("ssim_masked", float("nan"))),
-                "full_fid": _fmt4(full_m.get("fid_masked", float("nan"))),
                 "full_psnr": _fmt4(full_m.get("psnr_masked", float("nan"))),
+                "full_fid": _fmt4(full_m.get("fid_masked", float("nan"))),
                 "full_score": _fmt4(full_score),
-                "unseen_hicrep": _fmt4(unseen_m.get("hicrep_masked", float("nan"))),
-                "unseen_ssim": _fmt4(unseen_m.get("ssim_masked", float("nan"))),
-                "unseen_fid": _fmt4(unseen_m.get("fid_masked", float("nan"))),
-                "unseen_psnr": _fmt4(unseen_m.get("psnr_masked", float("nan"))),
-                "proxy_hicrep": _fmt4(proxy_m.get("hicrep_masked", float("nan"))),
-                "proxy_ssim": _fmt4(proxy_m.get("ssim_masked", float("nan"))),
-                "proxy_fid": _fmt4(proxy_m.get("fid_masked", float("nan"))),
-                "proxy_psnr": _fmt4(proxy_m.get("psnr_masked", float("nan"))),
+                "hicrep_norm": _fmt4(bd.norm["hicrep"]),
+                "ssim_norm": _fmt4(bd.norm["ssim"]),
+                "psnr_norm": _fmt4(bd.norm["psnr"]),
+                "fid_norm": _fmt4(bd.norm["fid"]),
+                "hicrep_contrib": _fmt4(bd.contrib["hicrep"]),
+                "ssim_contrib": _fmt4(bd.contrib["ssim"]),
+                "psnr_contrib": _fmt4(bd.contrib["psnr"]),
+                "fid_contrib": _fmt4(bd.contrib["fid"]),
             }
         )
         write_log(
             f"  step={cand.step:<7} [{cand.source}] | "
             f"Full(HiCRep={rows[-1]['full_hicrep']}, SSIM={rows[-1]['full_ssim']}, "
-            f"FID={rows[-1]['full_fid']}, PSNR={rows[-1]['full_psnr']}) | "
-            f"Unseen(HiCRep={rows[-1]['unseen_hicrep']}, FID={rows[-1]['unseen_fid']}) | "
+            f"PSNR={rows[-1]['full_psnr']}, FID={rows[-1]['full_fid']}) | "
+            f"composite={rows[-1]['full_score']} "
+            f"[contrib: H={rows[-1]['hicrep_contrib']}, S={rows[-1]['ssim_contrib']}, "
+            f"P={rows[-1]['psnr_contrib']}, F={rows[-1]['fid_contrib']}] | "
             f"{elapsed:.1f}s",
             log_path,
         )
 
-    win_idx, front_steps = _pick_winner(rows, args)
+    win_idx = _pick_winner(rows, args)
     for i, r in enumerate(rows):
         r["selected"] = "1" if i == win_idx else "0"
     if os.path.isfile(ranking_csv):
@@ -631,54 +669,20 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         append_csv_row(ranking_csv, r, RANKING_FIELDS)
 
     winner = rows[win_idx]
-    win_model = _load_model_weights(args, str(winner["checkpoint"]), device)
-    group_rows = _evaluate_by_group(
-        model=win_model,
-        loader=loader,
-        val_paths=val_ds.image_paths,
-        schedule=schedule,
-        device=device,
-        num_sample_steps=int(args.val_sample_steps),
-        prediction=str(args.prediction).strip().lower(),
-        infer_t=int(args.infer_t),
-        amp_dtype=amp_dtype,
-        seed=int(args.seed),
-    )
-    if os.path.isfile(group_csv):
-        os.remove(group_csv)
-    for dataset, chrom, cnt, gm in group_rows:
-        append_csv_row(
-            group_csv,
-            {
-                "dataset": dataset,
-                "chromosome": chrom,
-                "n": cnt,
-                "hicrep": _fmt4(gm.get("hicrep_masked", float("nan"))),
-                "ssim": _fmt4(gm.get("ssim_masked", float("nan"))),
-                "fid": _fmt4(gm.get("fid_masked", float("nan"))),
-                "psnr": _fmt4(gm.get("psnr_masked", float("nan"))),
-            },
-            GROUP_FIELDS,
-        )
-
+    best_path = os.path.join(args.checkpoint_dir, "best_model.pt")
     if bool(args.promote):
-        best_path = os.path.join(args.checkpoint_dir, "best_model.pt")
         win_path = str(winner["checkpoint"])
         if os.path.abspath(win_path) != os.path.abspath(best_path):
-            if os.path.isfile(best_path):
-                backup_path = os.path.join(args.checkpoint_dir, "best_model_proxy.pt")
-                shutil.copyfile(best_path, backup_path)
             shutil.copyfile(win_path, best_path)
             write_log(f"Promoted step={winner['step']} ({win_path}) -> {best_path}", log_path)
         else:
             write_log(f"Confirmed existing {best_path} (step={winner['step']}) on 100% val", log_path)
 
     write_log(
-        f"Winner | step={winner['step']} | front={front_steps} | "
+        f"Winner | step={winner['step']} | composite={winner['full_score']} | "
         f"Full(HiCRep={winner['full_hicrep']}, SSIM={winner['full_ssim']}, "
-        f"FID={winner['full_fid']}, PSNR={winner['full_psnr']}) | "
-        f"Proxy(HiCRep={winner['proxy_hicrep']}) vs Unseen(HiCRep={winner['unseen_hicrep']}) | "
-        f"ranking={ranking_csv} | by_group={group_csv}",
+        f"PSNR={winner['full_psnr']}, FID={winner['full_fid']}) | "
+        f"best={best_path} | ranking={ranking_csv}",
         log_path,
     )
 

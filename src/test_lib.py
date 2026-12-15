@@ -5,28 +5,40 @@ import contextlib
 import os
 import re
 from collections import defaultdict
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from src.configs import DEFAULT_CONFIG_PATH, config_to_test_defaults, load_config
-from src.data_loader.load_data import MASK_PLACEMENTS, CustomDataset
-from src.metric import ValImageMetrics
+from src.data_loader.load_data import (
+    MASK_PLACEMENTS,
+    CustomDataset,
+    dataloader_worker_init,
+)
+from src.metric import MetricAccumulator, SharedMetricExtractor
 from src.model import DiffusionTransformer
 from src.utils import (
     DiffusionSchedule,
     append_csv_row,
+    compile_dit_stages as _compile_dit_stages,
+    enable_fast_cuda as _enable_fast_cuda,
+    prepare_batch as _prepare_batch,
+    resolve_device as _resolve_device,
     select_fixed_indices,
     write_log,
 )
 
 
 METRIC_FIELDS = [
-    "dataset",
+    "organism",
+    "data_sample",
     "chromosome",
+    "level",
     "n",
     "psnr_masked",
     "ssim_masked",
@@ -34,7 +46,10 @@ METRIC_FIELDS = [
     "hicrep_masked",
 ]
 
-_CHR_RE = re.compile(r"(?:^|/)(chr(?:\d+|X|Y|M|MT))(?:/|$)", re.IGNORECASE)
+_CHR_PART = r"chr(?:\d+[LR]?|X|Y|Z|W|M|MT)"
+_CHR_RE = re.compile(rf"(?:^|/)({_CHR_PART})(?:/|$)", re.IGNORECASE)
+_CHR_FULL_RE = re.compile(_CHR_PART, re.IGNORECASE)
+_CHR_SORT_RE = re.compile(r"^chr(\d+)([LR]?)|^chr(X|Y|Z|W|M|MT)$", re.IGNORECASE)
 # Drop duration suffix: dmso_control_30m -> dmso_control, dtag_v1_60m -> dtag_v1
 _DURATION_RE = re.compile(r"_\d+m$", re.IGNORECASE)
 
@@ -45,32 +60,54 @@ def _chromosome_from_path(path: str) -> str:
 
 
 def _dataset_from_path(path: str) -> str:
-    """Experiment folder above ``chr*``, without duration suffix (``_30m`` / ``_60m``)."""
     parts = str(path).replace("\\", "/").split("/")
     raw = "unknown"
     for i, part in enumerate(parts):
-        if re.fullmatch(r"chr(?:\d+|X|Y|M|MT)", part, flags=re.IGNORECASE):
+        if _CHR_FULL_RE.fullmatch(part):
             raw = parts[i - 1] if i > 0 else "unknown"
             break
     return _DURATION_RE.sub("", raw)
+
+
+def _organism_from_path(path: str) -> str:
+    """Organism folder two levels above ``chr*`` (fallback: 2nd dot-field of dataset)."""
+    parts = str(path).replace("\\", "/").split("/")
+    for i, part in enumerate(parts):
+        if _CHR_FULL_RE.fullmatch(part):
+            if i >= 2 and parts[i - 2] and not parts[i - 2].isdigit():
+                return parts[i - 2]
+            ds_name = _DURATION_RE.sub("", parts[i - 1]) if i > 0 else ""
+            dot_parts = ds_name.split(".")
+            if len(dot_parts) >= 2 and dot_parts[1]:
+                return dot_parts[1]
+            return "unknown"
+    return "unknown"
 
 
 def _labels_from_path(path: str) -> Tuple[str, str]:
     return _dataset_from_path(path), _chromosome_from_path(path)
 
 
-def _chr_sort_key(name: str) -> Tuple[int, int, str]:
-    m = re.fullmatch(r"chr(\d+|X|Y|M|MT)", name, flags=re.IGNORECASE)
+def _hierarchy_labels_from_path(path: str) -> Tuple[str, str, str]:
+    return (
+        _organism_from_path(path),
+        _dataset_from_path(path),
+        _chromosome_from_path(path),
+    )
+
+
+def _chr_sort_key(name: str) -> Tuple[int, int, str, str]:
+    m = _CHR_SORT_RE.fullmatch(name)
     if not m:
-        return (1, 0, name)
-    tok = m.group(1).upper()
-    if tok.isdigit():
-        return (0, int(tok), name)
-    order = {"X": 23, "Y": 24, "M": 25, "MT": 25}
-    return (0, order.get(tok, 99), name)
+        return (1, 0, "", name)
+    if m.group(1) is not None:
+        return (0, int(m.group(1)), (m.group(2) or "").upper(), name)
+    tok = m.group(3).upper()
+    order = {"X": 100, "Y": 101, "Z": 102, "W": 103, "M": 104, "MT": 104}
+    return (0, order.get(tok, 199), "", name)
 
 
-def _group_sort_key(key: Tuple[str, str]) -> Tuple[str, Tuple[int, int, str]]:
+def _group_sort_key(key: Tuple[str, str]) -> Tuple[str, Tuple[int, int, str, str]]:
     dataset, chrom = key
     return (dataset, _chr_sort_key(chrom))
 
@@ -84,6 +121,28 @@ def group_indices_by_dataset_chromosome(
     return {
         key: groups[key]
         for key in sorted(groups.keys(), key=_group_sort_key)
+    }
+
+
+def group_indices_by_hierarchy(
+    paths: Sequence[str],
+) -> Dict[str, Dict[str, Dict[str, List[int]]]]:
+    """Nested ``organism -> data_sample -> chromosome -> [indices]`` mapping."""
+    tree: Dict[str, Dict[str, Dict[str, List[int]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(list))
+    )
+    for i, path in enumerate(paths):
+        org, sample, chrom = _hierarchy_labels_from_path(path)
+        tree[org][sample][chrom].append(i)
+    return {
+        org: {
+            sample: {
+                chrom: tree[org][sample][chrom]
+                for chrom in sorted(tree[org][sample].keys(), key=_chr_sort_key)
+            }
+            for sample in sorted(tree[org].keys())
+        }
+        for org in sorted(tree.keys())
     }
 
 
@@ -137,6 +196,21 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--device", type=str, default=d["device"])
     p.add_argument("--split", type=str, default=d["split"], choices=("train", "val", "test"))
     p.add_argument("--batch-size", type=int, default=d["batch_size"])
+    p.add_argument("--num-workers", type=int, default=d["num_workers"])
+    p.add_argument("--cache-features", action=argparse.BooleanOptionalAction, default=d["cache_features"])
+    p.add_argument("--cache-dir", type=str, default=d["cache_dir"])
+    p.add_argument(
+        "--use-compile",
+        action=argparse.BooleanOptionalAction,
+        default=d["use_compile"],
+        help="Enable torch.compile on DiT stages for faster CUDA inference.",
+    )
+    p.add_argument(
+        "--require-cuda",
+        action="store_true",
+        default=False,
+        help="Fail instead of falling back to CPU when CUDA is requested but unavailable.",
+    )
     p.add_argument(
         "--num-samples",
         type=int,
@@ -154,6 +228,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=float,
         default=d["max_zero_frac"],
         help="Drop maps with zero fraction > MAX_ZERO_FRAC (default 0.5; >= 1.0 disables).",
+    )
+    p.add_argument(
+        "--filter-sparse",
+        "--filter-test-sparse",
+        dest="max_zero_frac",
+        action="store_const",
+        const=0.5,
+        help="Enable sparsity filtering (drop maps with zero fraction > 0.5).",
     )
     p.add_argument(
         "--no-filter",
@@ -246,8 +328,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 def load_model(args: argparse.Namespace, device: torch.device) -> DiffusionTransformer:
-    ckpt = torch.load(args.checkpoint, map_location=device)
-    state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    ckpt = torch.load(args.checkpoint, map_location="cpu")
+    if isinstance(ckpt, dict) and ckpt.get("ema_model") is not None:
+        state = ckpt["ema_model"]
+    elif isinstance(ckpt, dict) and "model" in ckpt:
+        state = ckpt["model"]
+    else:
+        state = ckpt
     # LabelEmbedder is num_classes + 1 when trained with class_dropout_prob > 0.
     num_classes = 1
     y_key = "y_embedder.embedding_table.weight"
@@ -286,57 +373,107 @@ def load_model(args: argparse.Namespace, device: torch.device) -> DiffusionTrans
     }
     model.load_state_dict(state, strict=False)
     model.eval()
+    if device.type == "cuda" and bool(getattr(args, "use_compile", False)):
+        _compile_dit_stages(model)
     return model
 
 
 def _metrics_row(
-    dataset: str,
+    organism: str,
+    data_sample: str,
     chromosome: str,
+    level: str,
     n: int,
     metrics: Dict[str, float],
 ) -> Dict[str, object]:
     row: Dict[str, object] = {
-        "dataset": dataset,
+        "organism": organism,
+        "data_sample": data_sample,
         "chromosome": chromosome,
+        "level": level,
         "n": int(n),
     }
     for k in METRIC_FIELDS:
-        if k in ("dataset", "chromosome", "n"):
+        if k in row:
             continue
         row[k] = f"{float(metrics.get(k, float('nan'))):.4f}"
     return row
 
 
+@dataclass(frozen=True)
+class _BatchMeta:
+    organism: str
+    data_sample: str
+    chromosome: str
+    indices: List[int]
+    is_last_batch_of_chr: bool
+    is_last_chr_of_sample: bool
+    is_last_sample_of_org: bool
+
+
+class _GroupedBatchSampler:
+    """Yields batches in ``organism -> data_sample -> chromosome`` order without crossing boundaries."""
+
+    def __init__(
+        self,
+        hierarchy: Dict[str, Dict[str, Dict[str, List[int]]]],
+        batch_size: int,
+    ) -> None:
+        self.batch_meta: List[_BatchMeta] = []
+        bs = max(1, int(batch_size))
+        for org, samples in hierarchy.items():
+            sample_names = list(samples.keys())
+            for s_idx, sample in enumerate(sample_names):
+                is_last_sample = s_idx == len(sample_names) - 1
+                chroms = samples[sample]
+                chrom_names = list(chroms.keys())
+                for c_idx, chrom in enumerate(chrom_names):
+                    is_last_chr = c_idx == len(chrom_names) - 1
+                    idxs = chroms[chrom]
+                    for start in range(0, len(idxs), bs):
+                        chunk = idxs[start : start + bs]
+                        is_last_batch = start + bs >= len(idxs)
+                        self.batch_meta.append(
+                            _BatchMeta(
+                                organism=org,
+                                data_sample=sample,
+                                chromosome=chrom,
+                                indices=chunk,
+                                is_last_batch_of_chr=is_last_batch,
+                                is_last_chr_of_sample=is_last_batch and is_last_chr,
+                                is_last_sample_of_org=(
+                                    is_last_batch and is_last_chr and is_last_sample
+                                ),
+                            )
+                        )
+
+    def __iter__(self) -> Iterator[List[int]]:
+        for meta in self.batch_meta:
+            yield meta.indices
+
+    def __len__(self) -> int:
+        return len(self.batch_meta)
+
+
 def _save_sample_viz(
     dataset: str,
-    chrom: str,
-    idx: int,
     gt: np.ndarray,
     masked: np.ndarray,
     pred: np.ndarray,
     out_path: str,
-    split: str,
-    prediction: str,
-    infer_t: int,
 ) -> None:
     parent = os.path.dirname(out_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     fig, axes = plt.subplots(1, 3, figsize=(9, 3), squeeze=False)
-    panels = [(gt, "gt"), (masked, "masked"), (pred, "predicted")]
+    panels = [(gt, "GT"), (masked, "Masked"), (pred, "Predicted")]
     for col, (arr, title) in enumerate(panels):
         ax = axes[0, col]
         ax.imshow(arr, cmap="Reds", vmin=0.0, vmax=1.0, origin="upper")
         ax.set_xticks([])
         ax.set_yticks([])
         ax.set_title(title)
-        if col == 0:
-            ax.set_ylabel(f"idx={idx}", fontsize=9)
-    fig.suptitle(
-        f"Blind inpaint [{split}/{dataset}/{chrom}]  "
-        f"prediction={prediction} infer_t={infer_t}",
-        fontsize=11,
-    )
+    fig.suptitle(dataset, fontsize=10)
     fig.tight_layout()
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -344,9 +481,8 @@ def _save_sample_viz(
 
 @torch.inference_mode()
 def run_inference(args: argparse.Namespace) -> None:
-    device = torch.device(
-        args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu"
-    )
+    device = _resolve_device(args.device, require_cuda=bool(args.require_cuda))
+    _enable_fast_cuda(device)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     ac = (
         torch.amp.autocast("cuda", dtype=torch.bfloat16)
@@ -378,6 +514,12 @@ def run_inference(args: argparse.Namespace) -> None:
         log_path,
     )
 
+    cache_dir = (
+        str(args.cache_dir or "").strip()
+        or (os.path.join(args.img_dir, ".hicpaint_cache") if args.img_dir else None)
+        if bool(args.cache_features)
+        else None
+    )
     ds = CustomDataset(
         record_file=args.record_file,
         img_dir=args.img_dir,
@@ -389,16 +531,28 @@ def run_inference(args: argparse.Namespace) -> None:
         deterministic_masks=True,
         subset_fraction=float(args.subset_fraction),
         max_zero_frac=max_zero_frac,
+        cache_dir=cache_dir,
     )
     n_all = len(ds)
     if n_all <= 0:
         raise RuntimeError(f"No samples in {args.record_file} after subset_fraction")
 
-    by_group = group_indices_by_dataset_chromosome(ds.image_paths)
+    hierarchy_all = group_indices_by_hierarchy(ds.image_paths)
+    by_group = {
+        (sample, chrom): idxs
+        for samples in hierarchy_all.values()
+        for sample, chroms in samples.items()
+        for chrom, idxs in chroms.items()
+    }
     write_log(
-        "groups "
+        "organisms="
+        + str(len(hierarchy_all))
+        + " groups="
+        + str(len(by_group))
+        + " "
         + " ".join(f"{d}/{c}={len(idxs)}" for (d, c), idxs in by_group.items()),
         log_path,
+        also_print=False,
     )
 
     if int(args.num_samples) <= 0:
@@ -410,24 +564,48 @@ def run_inference(args: argparse.Namespace) -> None:
         indices = sorted(rng.choice(n_all, size=n, replace=False).tolist())
     index_set = set(int(i) for i in indices)
 
+    hierarchy: Dict[str, Dict[str, Dict[str, List[int]]]] = {}
+    for org, samples in hierarchy_all.items():
+        org_samples: Dict[str, Dict[str, List[int]]] = {}
+        for sample, chroms in samples.items():
+            s_chroms: Dict[str, List[int]] = {}
+            for chrom, idxs in chroms.items():
+                eligible = [i for i in idxs if i in index_set]
+                if eligible:
+                    s_chroms[chrom] = eligible
+            if s_chroms:
+                org_samples[sample] = s_chroms
+        if org_samples:
+            hierarchy[org] = org_samples
+
     viz_per_chr = max(0, int(args.viz_per_chromosome))
-    viz_by_group: Dict[Tuple[str, str], List[int]] = {}
-    for key, group_idxs in by_group.items():
-        eligible = [i for i in group_idxs if i in index_set]
-        if not eligible or viz_per_chr <= 0:
-            viz_by_group[key] = []
-            continue
-        dataset, chrom = key
-        # Seed offset per dataset×chr so picks stay fixed but independent.
-        group_seed = int(args.seed) + sum(ord(ch) for ch in f"{dataset}/{chrom}")
-        local = select_fixed_indices(len(eligible), viz_per_chr, group_seed)
-        viz_by_group[key] = [eligible[j] for j in local]
+    viz_by_group: Dict[Tuple[str, str, str], List[int]] = {}
+    for org, samples in hierarchy.items():
+        for sample, chroms in samples.items():
+            for chrom, eligible in chroms.items():
+                key = (org, sample, chrom)
+                if not eligible or viz_per_chr <= 0:
+                    viz_by_group[key] = []
+                    continue
+                # Seed offset per org×sample×chr so picks stay fixed but independent.
+                group_seed = int(args.seed) + sum(
+                    ord(ch) for ch in f"{org}/{sample}/{chrom}"
+                )
+                local = select_fixed_indices(len(eligible), viz_per_chr, group_seed)
+                viz_by_group[key] = [eligible[j] for j in local]
     viz_index_set = {i for idxs in viz_by_group.values() for i in idxs}
     write_log(
-        f"dataset_size={n_all} num_samples={n} "
-        f"viz="
-        + " ".join(f"{d}/{c}:{viz_by_group[(d, c)]}" for d, c in by_group),
+        f"organisms={len(hierarchy)} groups={sum(len(c) for s in hierarchy.values() for c in s.values())} "
+        f"dataset_size={n_all} num_samples={n} viz_images={len(viz_index_set)}",
         log_path,
+    )
+    write_log(
+        "viz="
+        + " ".join(
+            f"{o}/{s}/{c}:{idxs}" for (o, s, c), idxs in viz_by_group.items()
+        ),
+        log_path,
+        also_print=False,
     )
 
     model = load_model(args, device)
@@ -435,36 +613,71 @@ def run_inference(args: argparse.Namespace) -> None:
     prediction = str(args.prediction).strip().lower()
     infer_t = int(args.infer_t)
 
-    overall_metrics = ValImageMetrics().to(device)
-    overall_metrics.reset()
-    group_metrics = {key: ValImageMetrics().to(device) for key in by_group}
-    for meter in group_metrics.values():
-        meter.reset()
-    group_counts = {key: 0 for key in by_group}
-    dataset_metrics: Dict[str, ValImageMetrics] = {}
-    dataset_counts: Dict[str, int] = defaultdict(int)
-    for dataset, _chrom in by_group:
-        if dataset not in dataset_metrics:
-            dataset_metrics[dataset] = ValImageMetrics().to(device)
-            dataset_metrics[dataset].reset()
-    viz_cache: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    # One shared GPU InceptionV3 + 4 lightweight CPU accumulators (no per-group GPU copies).
+    extractor = SharedMetricExtractor().to(device)
+    extractor.eval()
+    chr_acc = MetricAccumulator()
+    sample_acc = MetricAccumulator()
+    org_acc = MetricAccumulator()
+    overall_acc = MetricAccumulator()
 
-    for idx in tqdm(indices, desc=f"infer[{args.split}]"):
-        idx = int(idx)
-        sample = ds[idx]
-        mask = sample["mask"].unsqueeze(0).to(device)
-        masked = sample["masked"].unsqueeze(0).to(device)
-        gt = sample["gt"].unsqueeze(0).to(device)
-        structure = torch.cat(
-            [
-                sample["edge"].unsqueeze(0).to(device),
-                sample["line"].unsqueeze(0).to(device),
-                sample["dot"].unsqueeze(0).to(device),
-            ],
-            dim=1,
+    viz_cache: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    viz_stem = os.path.splitext(args.viz_name)[0] or "inference_grid"
+    viz_saved_count = 0
+    if os.path.isfile(metrics_csv):
+        os.remove(metrics_csv)
+
+    def _record(
+        organism: str,
+        data_sample: str,
+        chromosome: str,
+        level: str,
+        count: int,
+        metrics: Dict[str, float],
+        also_print: bool = False,
+    ) -> None:
+        append_csv_row(
+            metrics_csv,
+            _metrics_row(organism, data_sample, chromosome, level, count, metrics),
+            METRIC_FIELDS,
         )
-        dataset, chrom = _labels_from_path(ds.image_paths[idx])
-        key = (dataset, chrom)
+        write_log(
+            f"[{level}] {organism}/{data_sample}/{chromosome} n={count} "
+            f"psnr_masked={metrics.get('psnr_masked', float('nan')):.4f} "
+            f"ssim_masked={metrics.get('ssim_masked', float('nan')):.4f} "
+            f"fid_masked={metrics.get('fid_masked', float('nan')):.4f} "
+            f"hicrep_masked={metrics.get('hicrep_masked', float('nan')):.4f}",
+            log_path,
+            also_print=also_print,
+        )
+
+    batch_size = min(max(1, int(args.batch_size)), n)
+    batch_sampler = _GroupedBatchSampler(hierarchy, batch_size=batch_size)
+    num_workers = min(int(args.num_workers), 4)
+    loader_kwargs: Dict[str, object] = {
+        "batch_sampler": batch_sampler,
+        "num_workers": num_workers,
+        "pin_memory": (device.type == "cuda"),
+    }
+    if num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+        loader_kwargs["prefetch_factor"] = 4
+        loader_kwargs["worker_init_fn"] = dataloader_worker_init
+    loader = DataLoader(ds, **loader_kwargs)
+
+    pbar = tqdm(
+        zip(batch_sampler.batch_meta, loader),
+        total=len(batch_sampler),
+        desc=f"infer[{args.split}]",
+        dynamic_ncols=True,
+    )
+    for meta, batch in pbar:
+        gt, mask, masked, structure = _prepare_batch(batch, device)
+        gt = gt.float()
+        mask = mask.float()
+        masked = masked.float()
+        b = gt.shape[0]
+        y = torch.zeros(b, dtype=torch.long, device=device)
 
         with ac:
             if int(args.sample_steps) > 1:
@@ -472,6 +685,7 @@ def run_inference(args: argparse.Namespace) -> None:
                     model,
                     mask=mask,
                     masked=masked,
+                    y=y,
                     num_steps=int(args.sample_steps),
                     eta=0.0,
                     prediction=prediction,
@@ -482,94 +696,105 @@ def run_inference(args: argparse.Namespace) -> None:
                     model,
                     mask=mask,
                     masked=masked,
+                    y=y,
                     t_value=infer_t,
                     prediction=prediction,
                     structure=structure,
                 ).float()
-        overall_metrics.update(pred, gt, mask)
-        if key in group_metrics:
-            group_metrics[key].update(pred, gt, mask)
-            group_counts[key] += 1
-        if dataset in dataset_metrics:
-            dataset_metrics[dataset].update(pred, gt, mask)
-            dataset_counts[dataset] += 1
 
-        gt_np = gt[0, 0].detach().cpu().numpy()
-        masked_np = masked[0, 0].detach().cpu().numpy()
-        pred_np = pred[0, 0].detach().cpu().numpy()
+        chr_acc.update(extractor.extract(pred, gt, mask))
 
         if args.save_npy:
-            np.save(os.path.join(matrix_dir, f"pred_{idx:05d}.npy"), pred_np)
-            np.save(os.path.join(matrix_dir, f"gt_{idx:05d}.npy"), gt_np)
-            np.save(os.path.join(matrix_dir, f"masked_{idx:05d}.npy"), masked_np)
+            gt_all = gt[:, 0].detach().cpu().numpy()
+            masked_all = masked[:, 0].detach().cpu().numpy()
+            pred_all = pred[:, 0].detach().cpu().numpy()
+            for pos, idx in enumerate(meta.indices):
+                idx = int(idx)
+                gt_np, masked_np, pred_np = gt_all[pos], masked_all[pos], pred_all[pos]
+                np.save(os.path.join(matrix_dir, f"pred_{idx:05d}.npy"), pred_np)
+                np.save(os.path.join(matrix_dir, f"gt_{idx:05d}.npy"), gt_np)
+                np.save(os.path.join(matrix_dir, f"masked_{idx:05d}.npy"), masked_np)
+                if idx in viz_index_set:
+                    viz_cache[idx] = (gt_np, masked_np, pred_np)
+        else:
+            for pos, idx in enumerate(meta.indices):
+                idx = int(idx)
+                if idx in viz_index_set:
+                    viz_cache[idx] = (
+                        gt[pos, 0].detach().cpu().numpy(),
+                        masked[pos, 0].detach().cpu().numpy(),
+                        pred[pos, 0].detach().cpu().numpy(),
+                    )
 
-        if idx in viz_index_set:
-            viz_cache[idx] = (gt_np, masked_np, pred_np)
+        if meta.is_last_batch_of_chr:
+            _record(
+                meta.organism,
+                meta.data_sample,
+                meta.chromosome,
+                "chromosome",
+                chr_acc.count,
+                chr_acc.compute(),
+            )
+            sample_acc.merge(chr_acc)
+            chr_acc.reset()
 
-    if os.path.isfile(metrics_csv):
-        os.remove(metrics_csv)
+            v_idxs = viz_by_group.get(
+                (meta.organism, meta.data_sample, meta.chromosome), []
+            )
+            for v_pos, idx in enumerate(v_idxs):
+                if idx not in viz_cache:
+                    continue
+                gt_np, masked_np, pred_np = viz_cache.pop(idx)
+                suffix = "" if len(v_idxs) == 1 else f"_{v_pos}"
+                out_fig = os.path.join(
+                    viz_dir,
+                    f"{viz_stem}_{meta.organism}_{meta.data_sample}_{meta.chromosome}{suffix}.png",
+                )
+                _save_sample_viz(
+                    dataset=meta.data_sample,
+                    gt=gt_np,
+                    masked=masked_np,
+                    pred=pred_np,
+                    out_path=out_fig,
+                )
+                viz_saved_count += 1
 
-    def _log_metrics(label: str, count: int, metrics: Dict[str, float]) -> None:
-        write_log(
-            f"{label} n={count} "
-            f"psnr_masked={metrics.get('psnr_masked', float('nan')):.4f} "
-            f"ssim_masked={metrics.get('ssim_masked', float('nan')):.4f} "
-            f"fid_masked={metrics.get('fid_masked', float('nan')):.4f} "
-            f"hicrep_masked={metrics.get('hicrep_masked', float('nan')):.4f}",
-            log_path,
-        )
+        if meta.is_last_chr_of_sample:
+            _record(
+                meta.organism,
+                meta.data_sample,
+                "all",
+                "sample_avg",
+                sample_acc.count,
+                sample_acc.compute(),
+            )
+            org_acc.merge(sample_acc)
+            sample_acc.reset()
 
-    for key in by_group:
-        dataset, chrom = key
-        metrics = group_metrics[key].compute()
-        append_csv_row(
-            metrics_csv,
-            _metrics_row(dataset, chrom, group_counts[key], metrics),
-            METRIC_FIELDS,
-        )
-        _log_metrics(f"{dataset}/{chrom}", group_counts[key], metrics)
+        if meta.is_last_sample_of_org:
+            _record(
+                meta.organism,
+                "all",
+                "all",
+                "organism_avg",
+                org_acc.count,
+                org_acc.compute(),
+            )
+            overall_acc.merge(org_acc)
+            org_acc.reset()
 
-    for dataset in sorted(dataset_metrics.keys()):
-        metrics = dataset_metrics[dataset].compute()
-        append_csv_row(
-            metrics_csv,
-            _metrics_row(dataset, "all", dataset_counts[dataset], metrics),
-            METRIC_FIELDS,
-        )
-        _log_metrics(f"{dataset}/all", dataset_counts[dataset], metrics)
-
-    all_metrics = overall_metrics.compute()
-    append_csv_row(
-        metrics_csv,
-        _metrics_row("all", "all", n, all_metrics),
-        METRIC_FIELDS,
+    _record(
+        "all",
+        "all",
+        "all",
+        "overall_avg",
+        overall_acc.count,
+        overall_acc.compute(),
+        also_print=True,
     )
-    _log_metrics("all/all", n, all_metrics)
+    if viz_saved_count > 0:
+        write_log(f"saved {viz_saved_count} viz -> {viz_dir}", log_path)
     write_log(f"metrics -> {metrics_csv}", log_path)
-
-    viz_stem = os.path.splitext(args.viz_name)[0] or "inference_grid"
-    for key, vidxs in viz_by_group.items():
-        dataset, chrom = key
-        for idx in vidxs:
-            if idx not in viz_cache:
-                continue
-            gt_np, masked_np, pred_np = viz_cache[idx]
-            out_fig = os.path.join(
-                viz_dir, f"{viz_stem}_{dataset}_{chrom}_idx{idx:05d}.png"
-            )
-            _save_sample_viz(
-                dataset=dataset,
-                chrom=chrom,
-                idx=idx,
-                gt=gt_np,
-                masked=masked_np,
-                pred=pred_np,
-                out_path=out_fig,
-                split=args.split,
-                prediction=args.prediction,
-                infer_t=args.infer_t,
-            )
-            write_log(f"saved viz -> {out_fig}", log_path)
 
     if args.save_npy:
         write_log(f"saved matrices -> {matrix_dir}", log_path)

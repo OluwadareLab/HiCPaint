@@ -34,11 +34,11 @@ class DiffusionTransformer(nn.Module):
         depth: int = 24,
         num_heads: int = 12,
         mlp_ratio: float = 4.0,
-        class_dropout_prob: float = 0.2,
+        class_dropout_prob: float = 0.1,
         num_classes: int = 1000,
         learn_sigma: bool = True,
         attn_drop: float = 0.0,
-        proj_drop: float = 0.0,
+        proj_drop: float = 0.1,
         ffc_blocks: int = 4,
         ffc_ratio_global: float = 0.5,
         ffc_downsample: int = 1,
@@ -393,8 +393,10 @@ class DiffusionTransformer(nn.Module):
         t_emb = self.t_embedder(t)
         y_emb = self.y_embedder(y, self.training)
         c = t_emb + y_emb
-        patch_bias = self._patch_key_bias(mask)
-        attn_bias = patch_bias.flatten(2).unsqueeze(2)
+        patch_bias = (
+            self._patch_key_bias(mask) if self.mask_attn_bias != 0.0 else None
+        )
+        attn_bias = patch_bias.flatten(2).unsqueeze(2) if patch_bias is not None else None
 
         rope = (self.rope_cos, self.rope_sin)
 
@@ -423,8 +425,16 @@ class DiffusionTransformer(nn.Module):
             cross_i += 1
 
         if self.lg_blocks > 0:
-            local_bias = window_attn_bias(patch_bias, self.lg_window)
-            global_bias = pooled_attn_bias(patch_bias, self.lg_pool)
+            local_bias = (
+                window_attn_bias(patch_bias, self.lg_window)
+                if patch_bias is not None
+                else None
+            )
+            global_bias = (
+                pooled_attn_bias(patch_bias, self.lg_pool)
+                if patch_bias is not None
+                else None
+            )
             rope_global = (rope, (self.rope_pool_cos, self.rope_pool_sin))
             for block in self.lg_stage:
                 tokens = block(

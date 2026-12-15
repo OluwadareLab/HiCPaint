@@ -189,7 +189,7 @@ class LocalGlobalBlock(nn.Module):
         window: int = 4,
         pool: int = 4,
         attn_drop: float = 0.0,
-        proj_drop: float = 0.0,
+        proj_drop: float = 0.1,
     ):
         super().__init__()
         self.norm_local = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)

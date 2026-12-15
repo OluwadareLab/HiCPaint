@@ -474,31 +474,68 @@ class CustomDataset:
                 flags.extend(part)
         return [path for path, keep in zip(paths, flags) if keep]
 
-    def _filter_sparse(self, paths: List[str], max_zero_frac: float) -> List[str]:
-        """Drop maps with more than ``max_zero_frac`` zero pixels (cached per record file)."""
+    def _sparse_cache_signature(self, paths: Sequence[str]) -> str:
+        """Fingerprint record contents and metadata for every resolved input map."""
+        digest = hashlib.sha256()
+        digest.update(b"hicpaint-sparse-cache-v2\0")
+        digest.update(os.path.realpath(os.path.abspath(self.img_dir)).encode("utf-8"))
+        digest.update(b"\0")
+        with open(self.record_file, "rb") as fid:
+            for chunk in iter(lambda: fid.read(1024 * 1024), b""):
+                digest.update(chunk)
+
+        for path in paths:
+            resolved = path
+            try:
+                os.stat(path)
+            except FileNotFoundError:
+                if os.path.basename(path) == "img.npy":
+                    resolved = locate_map_file(path, self.img_dir)
+            resolved = os.path.realpath(resolved)
+            digest.update(b"\0")
+            digest.update(resolved.encode("utf-8"))
+            try:
+                stat = os.stat(resolved)
+            except FileNotFoundError:
+                digest.update(b"\0missing")
+            else:
+                digest.update(f"\0{stat.st_size}:{stat.st_mtime_ns}".encode("ascii"))
+        return digest.hexdigest()
+
+    def _filter_sparse(
+        self, paths: List[str], max_zero_frac: float, cache_signature: str
+    ) -> List[str]:
+        """Drop overly sparse maps, reusing only cache entries with matching inputs."""
         if max_zero_frac >= 1.0 or not paths:
             return paths
         cache = f"{self.record_file}.zf{max_zero_frac:g}.keep"
-        if os.path.isfile(cache) and os.path.getmtime(cache) >= os.path.getmtime(
-            self.record_file
-        ):
-            with open(cache, "r") as fid:
-                keep = {line.strip() for line in fid if line.strip()}
-            kept = []
-            for path in paths:
-                if path in keep:
-                    kept.append(path)
-                    continue
-                if os.path.basename(path) == "img.npy":
-                    sibling = os.path.join(os.path.dirname(path), "img2.npy")
-                    if sibling in keep:
+        header = f"# hicpaint-sparse-cache-v2 {cache_signature}"
+        if os.path.isfile(cache):
+            with open(cache, "r", encoding="utf-8") as fid:
+                first = fid.readline().rstrip("\n")
+                keep = (
+                    {line.strip() for line in fid if line.strip()}
+                    if first == header
+                    else set()
+                )
+            if first == header:
+                kept = []
+                for path in paths:
+                    if path in keep:
                         kept.append(path)
-            return kept
+                        continue
+                    if os.path.basename(path) == "img.npy":
+                        sibling = os.path.join(os.path.dirname(path), "img2.npy")
+                        if sibling in keep:
+                            kept.append(path)
+                return kept
         kept = self._scan_sparse(paths, max_zero_frac)
         tmp = f"{cache}.{os.getpid()}.tmp"
         try:
-            with open(tmp, "w") as fid:
-                fid.write("\n".join(kept) + "\n")
+            with open(tmp, "w", encoding="utf-8") as fid:
+                fid.write(header + "\n")
+                if kept:
+                    fid.write("\n".join(kept) + "\n")
             os.replace(tmp, cache)
         except OSError:
             pass
@@ -522,40 +559,26 @@ class CustomDataset:
         del augment  # reserved; flips not applied to structured Hi-C yet
         t0 = time.perf_counter()
         zf = float(max_zero_frac)
-        keep_file = f"{self.record_file}.zf{zf:g}.keep"
+        prepared = self._prep_paths()
+        prepared_count = len(prepared)
+        signature = self._sparse_cache_signature(prepared)
+        cache_header = f"# hicpaint-paths-cache-v2 {signature}"
         paths_cache = f"{self.record_file}.zf{zf:g}.paths.cache"
-        header = f"# img_dir={self.img_dir}"
-        rec_mtime = os.path.getmtime(self.record_file)
-        keep_ok = zf >= 1.0 or (
-            os.path.isfile(keep_file) and os.path.getmtime(keep_file) >= rec_mtime
-        )
         filtered: Optional[List[str]] = None
-        prepared_count: Optional[int] = None
-        if (
-            keep_ok
-            and os.path.isfile(paths_cache)
-            and os.path.getmtime(paths_cache) >= rec_mtime
-            and (
-                zf >= 1.0
-                or os.path.getmtime(paths_cache) >= os.path.getmtime(keep_file)
-            )
-        ):
-            with open(paths_cache, "r") as fid:
+        if os.path.isfile(paths_cache):
+            with open(paths_cache, "r", encoding="utf-8") as fid:
                 first = fid.readline().rstrip("\n")
-                if first == header:
+                if first == cache_header:
                     filtered = [line.strip() for line in fid if line.strip()]
                     sparse_mode = "cache"
 
         if filtered is None:
-            prepared = self._prep_paths()
-            prepared_count = len(prepared)
-            cache_hit = zf < 1.0 and bool(prepared) and keep_ok
-            filtered = self._filter_sparse(prepared, zf)
-            sparse_mode = "off" if zf >= 1.0 else ("cache" if cache_hit else "scan")
+            filtered = self._filter_sparse(prepared, zf, signature)
+            sparse_mode = "off" if zf >= 1.0 else "scan"
             tmp = f"{paths_cache}.{os.getpid()}.tmp"
             try:
-                with open(tmp, "w") as fid:
-                    fid.write(header + "\n")
+                with open(tmp, "w", encoding="utf-8") as fid:
+                    fid.write(cache_header + "\n")
                     if filtered:
                         fid.write("\n".join(filtered) + "\n")
                 os.replace(tmp, paths_cache)

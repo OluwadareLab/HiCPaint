@@ -1,7 +1,7 @@
 device: cuda
 
 dir:
-  output: /home/hc0783@unt.ad.unt.edu/workspace/hicpaint/output/w_model_5
+  output: /home/hc0783@unt.ad.unt.edu/workspace/hicpaint/output/cwm8
   out_folder_name: ""     # optional subfolder created under dir.output for all run outputs
   model_state: ${dir.output}/checkpoints
   data: /mnt/data/hc078/hicpaint/patches/dataset_dict_5000_256
@@ -21,7 +21,7 @@ file:
   log: ${dir.output}/train.log
 
 data:
-  batch_size: 48
+  batch_size: 64
   mask_size: 64
   mask_placement: mixed   # diagonal | random (anywhere) | mixed (50/50 per sample)
   num_workers: 8
@@ -32,27 +32,29 @@ data:
   cache_dir: ""           # empty -> <dir.image>/.hicpaint_cache
 
 training:
-  max_steps: 146000        # ~50 epochs at 2,913 steps/epoch (drop_last=True, bs=48)
-  early_eval_step: 0       # 0 disables extra 500-step check; schedule uses 2.5k quick + 10k bench
-  val_loss_every: 2500     # Stratified fixed-proxy check interval (steps): loss + 1-step + DDIM + viz
+  grad_accum_steps: 2    # effective batch size = 2 * 64 = 128
+  max_steps: 100000        # optimizer steps (128 effective samples/step)
+  early_eval_step: 0       # 0 disables extra early check; schedule uses 1k eval/save
+  val_loss_every: 1000     # Stratified fixed-proxy check interval (optimizer steps)
   val_sample_every: 0      # 0 disables mid-run 25% bench; post-training uses 100% val via scripts/select_best_val.py
   eval_batch_size: 128     # independent of training batch_size (15.64 GB peak in bf16 inference)
-  val_loss_samples: 256    # Stratified fixed val proxy size for 1-NFE loss & 1-step metrics
+  val_loss_samples: 1000   # Stratified fixed val proxy size for 1-NFE loss & 1-step metrics
   val_loss_timesteps: 3    # stratified timesteps per sample (covers low/mid/high noise buckets)
-  val_sample_count: 256    # Stratified fixed val proxy size for DDIM (matches 1-step to avoid FID n-bias)
+  val_sample_count: 1000   # Stratified fixed val proxy size for DDIM (matches 1-step to avoid FID n-bias)
   val_bench_fraction: 0.25 # 25% fraction when val_sample_every > 0
-  val_bench_ddim_samples: 256  # DDIM samples when val_sample_every > 0
+  val_bench_ddim_samples: 1000 # DDIM samples when val_sample_every > 0
   val_sample_steps: 25     # DDIM steps for multi-step sampling
   val_grid_every: 10000    # Save lightweight EMA weights to checkpoints/grid/ for 100%-val re-ranking
-  save_every: 2500         # periodic checkpoint interval (steps)
+  save_every: 1000         # periodic checkpoint interval (optimizer steps)
   log_every: 50            # tqdm / running-loss refresh
-  lr: 1.2e-4
+  lr: 2.0e-4
   min_lr: 1.0e-6
   weight_decay: 0.02      # applied to matmul/conv weights only (not norms/biases)
-  warmup_steps: 2500       # linear LR warmup steps
+  warmup_steps: 3000       # linear LR warmup optimizer steps
   grad_clip: 1.0
-  patience: 6              # early-stop after N evals without raw sel_score gain > early_stop_min_delta; 0 disables
-  early_stop_min_delta: 0.005  # minimum raw sel_score improvement to reset patience
+  patience: 8              # early-stop after N evals (8,000 steps) without composite gain >= early_stop_min_delta; 0 disables
+  early_stop_min_steps: 15000  # grace period (optimizer steps) before early stopping can trigger
+  early_stop_min_delta: 1.0e-4 # minimum composite score improvement to reset patience and save best
   ema_decay: 0.9995       # EMA weights are evaluated and checkpointed; 0 disables
   use_amp: true           # bf16 autocast (all losses and FFT/spectral terms stay fp32)
   use_compile: true       # torch.compile on DiT/FFC/conv_head stages
@@ -79,8 +81,6 @@ training:
   adv_weight: 0.1
   adv_mse_threshold: 0.4
   adv_t_max_frac: 0.4
-  adaptive_adv: true      # scale adv by ||grad rec|| / ||grad adv|| at decoder.net[-1]
-  adv_lambda_max: 20.0    # cap adaptive adversarial multiplier (10-50 prevents 100x spikes)
   fm_weight: 2.0          # D feature-matching L1 on adv-gated samples; 0 disables
   d_lr: 1.0e-4
   adv_real_label: 0.9
@@ -92,14 +92,19 @@ training:
   ssim_t_max_frac: 1.0
   x0_l1_weight: 0.0       # folded into charbonnier; keep 0 to avoid double-counting
   x0_l1_t_max_frac: 0.3
-  # Best checkpoint selection on masked HiCRep/SSIM/FID/PSNR (priority order)
-  best_selection: balanced   # balanced (pareto + min-max balance & priority) | weighted
-  best_min_step: 2500        # ignore early steps for selection
-  # Priority weights (used by both balanced tie/mean term and weighted score)
-  best_hicrep_weight: 4.0
-  best_ssim_weight: 3.0
-  best_fid_weight: 2.0
-  best_psnr_weight: 1.0
+  # Best checkpoint selection on optimal scale-balanced masked score (equal weights in [0, 1])
+  best_selection: optimal    # optimal (equal-weight [0,1] score) | composite | weighted | balanced
+  best_min_step: 0           # ignore steps below this for best checkpoint tracking
+  select_top_k: 5            # max top candidate checkpoints to run 100%-val selection on
+  # Equal weights (0.25 each, sum=1.0) and max/worst normalization bounds
+  best_hicrep_weight: 0.25
+  best_ssim_weight: 0.25
+  best_psnr_weight: 0.25
+  best_fid_weight: 0.25
+  best_hicrep_scale: 1.0     # max HiCRep = 1.0
+  best_ssim_scale: 1.0       # max SSIM = 1.0
+  best_psnr_scale: 40.0      # max PSNR = 40.0
+  best_fid_scale: 400.0      # worst FID = 400.0 -> clip(1 - FID / 400, 0, 1)
 
 model:
   # Spatial / diffusion
@@ -113,7 +118,7 @@ model:
   hidden_size: 512        # head_dim = hidden_size / num_heads must be divisible by 4 (2D RoPE)
   depth: 4                # main self-attn DiTBlock count
   num_heads: 8
-  dropout: 0.05           # proj dropout; attention dropout stays 0
+  dropout: 0.1            # proj dropout; attention dropout stays 0
   mask_attn_bias: 4.0     # soft down-weight hole keys (MAT-style)
 
   # Structure stream (edge / line / dot) + cross-attn into main
